@@ -36,7 +36,7 @@ void wire_delay(int ticks)
 
 void wire_write_bit(int bit)
 {
-    /* Set SWDIO value */
+    /* Phase 0: Set SWDIO to data value */
     if (bit) {
         GPIOA_BSHR = SWDIO_BSHR_SET;    /* PA3 HIGH */
     } else {
@@ -44,11 +44,15 @@ void wire_write_bit(int bit)
     }
     wire_delay(SWD_BIT_DELAY_TICKS);
 
-    /* Clock high */
+    /* Phase 1: Clock HIGH (target samples SWDIO on rising edge) */
     GPIOB_BSHR = SWCLK_BSHR_SET;        /* PB1 HIGH */
     wire_delay(SWD_BIT_DELAY_TICKS);
 
-    /* Clock low */
+    /* Phase 2: Clear SWDIO (return to idle LOW) */
+    GPIOA_BCR  = SWDIO_BSHR_SET;        /* PA3 LOW */
+    wire_delay(SWD_BIT_DELAY_TICKS);
+
+    /* Phase 3: Clock LOW */
     GPIOB_BCR  = SWCLK_BSHR_SET;        /* PB1 LOW */
     wire_delay(SWD_BIT_DELAY_TICKS);
 }
@@ -171,22 +175,21 @@ int wire_activate(void)
 {
     int i;
 
-    /* Send magic word sequence: 0x5AA50401, 0x5AA80403 */
-    /* These values from original sub_3A78 two-wire init */
-    {
-        uint32_t resp;
-        wire_xfer_frame(0x5AA50401, DMI_DATA0, DMI_OP_WRITE, &resp);
-        wire_xfer_frame(0x5AA80403, DMI_DATA0, DMI_OP_WRITE, &resp);
-    }
-
-    /* Send 100 idle clock pulses (sub_5910 loop: a5=0x64=100) */
+    /* Phase 1: Send 100 idle clock pulses with SWDIO HIGH (sub_5910 init) */
+    GPIOA_BSHR = SWDIO_BSHR_SET;    /* SWDIO = 1 */
     for (i = 0; i < 100; i++) {
-        /* Toggle SWCLK with SWDIO high (idle state) */
-        GPIOA_BSHR = SWDIO_BSHR_SET;    /* SWDIO = 1 */
         GPIOB_BSHR = SWCLK_BSHR_SET;    /* SWCLK = 1 */
         wire_delay(7);
         GPIOB_BCR  = SWCLK_BSHR_SET;    /* SWCLK = 0 */
         wire_delay(7);
+    }
+
+    /* Phase 2: Send magic word sequence (sub_3A78 two-wire init) */
+    /* 0x5AA50401, 0x5AA80403 */
+    {
+        uint32_t resp;
+        wire_xfer_frame(0x5AA50401, DMI_DATA0, DMI_OP_WRITE, &resp);
+        wire_xfer_frame(0x5AA80403, DMI_DATA0, DMI_OP_WRITE, &resp);
     }
 
     return 0;

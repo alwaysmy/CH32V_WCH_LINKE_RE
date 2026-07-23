@@ -49,7 +49,7 @@ void wire_timer_init(void)
 
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM2, ENABLE);
 
-    tim.TIM_Prescaler         = 9;         /* 96MHz / (9+1) = 9.6MHz */
+    tim.TIM_Prescaler         = 0;         /* 48MHz / (0+1) = 48MHz -> 20.8ns/tick */
     tim.TIM_CounterMode       = TIM_CounterMode_Up;
     tim.TIM_Period            = 0xFFFF;    /* free-running */
     tim.TIM_ClockDivision     = TIM_CKD_DIV1;
