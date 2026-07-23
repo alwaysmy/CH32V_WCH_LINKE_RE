@@ -1,0 +1,56 @@
+# Build output
+obj/
+*.o
+*.d
+*.elf
+*.hex
+*.bin
+*.map
+*.lst
+*.sym
+*.lss
+bulid/*
+build
+
+# IDE - MounRiver Studio
+.mrs/
+.settings/
+# .cproject
+# .project
+.template
+# *.launch
+# *.wvproj
+*.mrs-workspace
+
+# IDE - VS Code
+/.vscode/
+*.code-workspace
+.codeartsdoer/
+
+# OMC
+.omc/
+
+# Backup files
+*.bak
+*~
+*.swp
+*.swo
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+desktop.ini
+
+# CMake
+./CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+
+# Debug files
+*.su
