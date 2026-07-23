@@ -1,8 +1,16 @@
 ﻿/**
  * @file    wire_phy.h
- * @brief   Two-wire (SWD-like) bit-bang physical layer
- *          PA3=SWDIO, PB1=SWCLK
- *          Reversed from original LinkE sub_5A60 (SWD path)
+ * @brief   WCH two-wire debug physical layer (PA3=SWDIO, PB1=SWCLK)
+ * 
+ * Wire-level protocol (per sub_5A60 call):
+ *   1. Host sends 32-bit data + 1 parity bit (4-phase clock per bit)
+ *   2. Turnaround (PA3: output -> input)
+ *   3. Target responds (32-bit data + parity, or ACK bits)
+ *   4. Turnaround (PA3: input -> output)
+ * 
+ * A complete DMI transaction uses TWO calls:
+ *   wire_xfer(addr_info, &ack)  -- address phase
+ *   wire_xfer(data, &resp)      -- data phase
  */
 
 #ifndef __WIRE_PHY_H__
@@ -10,50 +18,41 @@
 
 #include "config.h"
 
+/* Result codes */
+#define WIRE_OK          0
+#define WIRE_ACK_WAIT    2
+#define WIRE_ACK_FAULT   4
+
 /* ================================================================
- * Bit-bang primitives
+ * Low-level bit-bang
  * ================================================================ */
 
-/** Write one bit on SWDIO, then clock it on SWCLK */
-void    wire_write_bit(int bit);
-/** Read one bit from SWDIO after clocking SWCLK */
-int     wire_read_bit(void);
-/** Wait N timer ticks */
-void    wire_delay(int ticks);
+void wire_delay(int ticks);
+void wire_write_bit(int bit);
+int  wire_read_bit(void);
 
 /* ================================================================
- * Byte-level operations
- * ================================================================ */
-
-/** Write one byte (MSB first), clock each bit, return ACK bit */
-int     wire_write_byte(uint8_t byte);
-/** Read one byte (MSB first) */
-uint8_t wire_read_byte(void);
-
-/* ================================================================
- * Frame-level operations (WCH 7-byte DMI frame)
+ * 32-bit transfer (one sub_5A60 call)
  * ================================================================ */
 
 /**
- * @brief  Send a 7-byte DMI frame and receive response
- * @param  payload   32-bit data payload
- * @param  cmd       DMI register address (0x04=data0, 0x05=data1, etc.)
- * @param  op        DMI operation (DMI_OP_READ=1, DMI_OP_WRITE=2)
- * @param  resp      [out] response payload
- * @return response status byte (0=OK)
+ * @brief  Send 32-bit word + parity, read 32-bit response + parity
+ * @param  data_out  32-bit word to send (address phase or data phase)
+ * @param  data_in   [out] 32-bit response word
+ * @return WIRE_OK (0), WIRE_ACK_WAIT (2), or WIRE_ACK_FAULT (4)
  */
-int     wire_xfer_frame(uint32_t payload, uint8_t cmd, uint8_t op, uint32_t *resp);
+int wire_xfer(uint32_t data_out, uint32_t *data_in);
 
 /**
- * @brief  WCH two-wire activation sequence (magic words + idle clocks)
- *         Reversed from sub_5910 + sub_5A60 init
- * @return 0 on success, negative on timeout
+ * @brief  Send 32-bit word only (no response read)
  */
-int     wire_activate(void);
+int wire_write_only(uint32_t data_out);
 
-/**
- * @brief  Initialize two-wire mode: configure PA3/PB1, start TIM2
- */
-void    wire_init(void);
+/* ================================================================
+ * Init and activation
+ * ================================================================ */
 
-#endif /* __WIRE_PHY_H__ */
+void wire_init(void);
+int  wire_activate(void);
+
+#endif

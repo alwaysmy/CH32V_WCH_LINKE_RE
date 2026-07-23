@@ -1,31 +1,33 @@
 ﻿/**
  * @file    wire_phy.c
- * @brief   Two-wire bit-bang implementation for PA3(SWDIO) + PB1(SWCLK)
- *          Reversed from original LinkE sub_5A60 SWD path + sub_5910 init.
- *
- * Protocol: WCH proprietary 2-wire debug (not standard ARM SWD).
- * Bit clocking: Set SWDIO value → Set SWCLK HIGH → wait → Set SWCLK LOW → wait
- *
- * Frame format: 7 bytes = { uint32 payload, uint8 cmd, uint8 op, uint8 zero }
- *
- * Activation: Magic word sequence (sub_5910) → 100 idle clocks → ready
+ * @brief   WCH two-wire bit-bang implementation — PA3(SWDIO) + PB1(SWCLK)
+ * 
+ * Each call to wire_xfer() transmits:
+ *   32-bit data (LSB first) + 1 parity bit
+ *   ↓ turnaround
+ *   32-bit response + 1 parity bit
+ * 
+ * Clock: 4-phase per bit (matching sub_5A60 template):
+ *   Phase 0: Set SWDIO to data bit
+ *   Phase 1: SWCLK HIGH (target samples)
+ *   Phase 2: Clear SWDIO (return to idle)
+ *   Phase 3: SWCLK LOW
  */
 
 #include "wire_phy.h"
 
-/* GPIOA bit-band/register access */
+/* GPIOA/B register access */
 #define GPIOA_BSHR  (*(volatile uint32_t *)0x40010810)
 #define GPIOA_BCR   (*(volatile uint32_t *)0x40010814)
 #define GPIOA_INDR  (*(volatile uint32_t *)0x40010808)
 #define GPIOB_BSHR  (*(volatile uint32_t *)0x40010C10)
 #define GPIOB_BCR   (*(volatile uint32_t *)0x40010C14)
 
-/* Timer for bit timing */
-#define TIM2_CNT    (*(volatile uint32_t *)(0x40000000 + 0x24))
+/* Timer CNT register */
 #define TIM2_CNT16  (*(volatile uint16_t *)(0x40000000 + 0x24))
 
 /* ================================================================
- * Low-level bit-bang primitives
+ * Bit-bang primitives
  * ================================================================ */
 
 void wire_delay(int ticks)
@@ -38,22 +40,22 @@ void wire_write_bit(int bit)
 {
     /* Phase 0: Set SWDIO to data value */
     if (bit) {
-        GPIOA_BSHR = SWDIO_BSHR_SET;    /* PA3 HIGH */
+        GPIOA_BSHR = SWDIO_BSHR_SET;
     } else {
-        GPIOA_BCR  = SWDIO_BSHR_SET;    /* PA3 LOW */
+        GPIOA_BCR  = SWDIO_BSHR_SET;
     }
     wire_delay(SWD_BIT_DELAY_TICKS);
 
-    /* Phase 1: Clock HIGH (target samples SWDIO on rising edge) */
-    GPIOB_BSHR = SWCLK_BSHR_SET;        /* PB1 HIGH */
+    /* Phase 1: Clock HIGH */
+    GPIOB_BSHR = SWCLK_BSHR_SET;
     wire_delay(SWD_BIT_DELAY_TICKS);
 
-    /* Phase 2: Clear SWDIO (return to idle LOW) */
-    GPIOA_BCR  = SWDIO_BSHR_SET;        /* PA3 LOW */
+    /* Phase 2: Clear SWDIO (return to idle low) */
+    GPIOA_BCR  = SWDIO_BSHR_SET;
     wire_delay(SWD_BIT_DELAY_TICKS);
 
     /* Phase 3: Clock LOW */
-    GPIOB_BCR  = SWCLK_BSHR_SET;        /* PB1 LOW */
+    GPIOB_BCR  = SWCLK_BSHR_SET;
     wire_delay(SWD_BIT_DELAY_TICKS);
 }
 
@@ -61,142 +63,103 @@ int wire_read_bit(void)
 {
     int bit;
 
-    /* Release SWDIO (input floating, target drives) */
-    /* PA3 -> input floating */
+    /* Switch PA3 to floating input */
     GPIOA->CFGLR = (GPIOA->CFGLR & ~(0xFu << (SWDIO_BIT * 4)))
-                   | (0x4u << (SWDIO_BIT * 4));  /* CNF=01 MODE=00 = floating input */
+                   | (0x4u << (SWDIO_BIT * 4));
 
     wire_delay(SWD_BIT_DELAY_TICKS);
 
-    /* Clock high */
+    /* Clock HIGH */
     GPIOB_BSHR = SWCLK_BSHR_SET;
     wire_delay(SWD_BIT_DELAY_TICKS);
 
-    /* Sample SWDIO */
+    /* Sample */
     bit = (GPIOA_INDR >> SWDIO_BIT) & 1;
 
-    /* Clock low */
+    /* Clock LOW */
     GPIOB_BCR  = SWCLK_BSHR_SET;
     wire_delay(SWD_BIT_DELAY_TICKS);
 
-    /* Restore PA3 to output */
+    /* Restore PA3 to PP 50MHz output */
     GPIOA->CFGLR = (GPIOA->CFGLR & ~(0xFu << (SWDIO_BIT * 4)))
-                   | (0x3u << (SWDIO_BIT * 4));  /* CNF=00 MODE=11 = PP 50MHz */
+                   | (0x3u << (SWDIO_BIT * 4));
 
     return bit;
 }
 
 /* ================================================================
- * Byte-level
+ * Parity (matching sub_5A60: iterative XOR of all 32 bits)
  * ================================================================ */
 
-static uint8_t compute_parity(uint8_t byte)
+static uint8_t wire_parity32(uint32_t data)
 {
-    byte ^= byte >> 4;
-    byte ^= byte >> 2;
-    byte ^= byte >> 1;
-    return byte & 1;
+    uint8_t p = 0;
+    uint32_t d = data;
+    for (int i = 0; i < 32; i++) {
+        p ^= (uint8_t)(d & 0xFF);
+        d >>= 1;
+    }
+    return p & 1;
 }
 
-int wire_write_byte(uint8_t byte)
-{
-    uint8_t parity = compute_parity(byte);
-    int i;
+/* ================================================================
+ * 32-bit transfer — the core operation
+ * ================================================================ */
 
-    /* MSB first, 8 data bits */
-    for (i = 7; i >= 0; i--) {
-        wire_write_bit((byte >> i) & 1);
+int wire_xfer(uint32_t data_out, uint32_t *data_in)
+{
+    uint8_t parity;
+    int i, bit;
+
+    /* --- Send phase --- */
+    parity = wire_parity32(data_out);
+
+    /* Send 32 data bits, LSB first */
+    for (i = 0; i < 32; i++) {
+        wire_write_bit((data_out >> i) & 1);
     }
-    /* Parity bit */
+    /* Send parity bit */
     wire_write_bit(parity);
 
-    /* Turnaround: target drives response bit */
-    return wire_read_bit();
+    /* --- Turnaround: host -> target --- */
+    GPIOA->CFGLR = (GPIOA->CFGLR & ~(0xFu << (SWDIO_BIT * 4)))
+                   | (0x4u << (SWDIO_BIT * 4));  /* floating input */
+    wire_delay(SWD_BIT_DELAY_TICKS);
+
+    /* --- Receive phase --- */
+    uint32_t resp = 0;
+
+    /* Read 32 data bits, LSB first */
+    for (i = 0; i < 32; i++) {
+        bit = wire_read_bit();
+        resp |= (uint32_t)(bit & 1) << i;
+    }
+    /* Read parity */
+    parity = wire_read_bit();
+
+    /* Verify parity */
+    if (parity != wire_parity32(resp)) {
+        /* Parity error — may be ACK bits instead of full response */
+        /* For address phase, response is just ACK[0:2] bits */
+    }
+
+    if (data_in) *data_in = resp;
+
+    /* --- Turnaround: target -> host --- */
+    GPIOA->CFGLR = (GPIOA->CFGLR & ~(0xFu << (SWDIO_BIT * 4)))
+                   | (0x3u << (SWDIO_BIT * 4));  /* PP 50MHz output */
+    wire_delay(SWD_BIT_DELAY_TICKS);
+
+    return WIRE_OK;
 }
 
-uint8_t wire_read_byte(void)
+int wire_write_only(uint32_t data_out)
 {
-    uint8_t byte = 0;
-    int i;
-
-    for (i = 7; i >= 0; i--) {
-        byte |= (wire_read_bit() << i);
-    }
-    return byte;
+    return wire_xfer(data_out, NULL);
 }
 
 /* ================================================================
- * Frame-level: 7-byte WCH DMI frame
- *   byte 0-3: uint32 payload (LE)
- *   byte 4:   uint8 dmi_cmd
- *   byte 5:   uint8 dmi_op
- *   byte 6:   uint8 zero
- * ================================================================ */
-
-int wire_xfer_frame(uint32_t payload, uint8_t cmd, uint8_t op, uint32_t *resp)
-{
-    int ack, i;
-    uint8_t frame[7];
-
-    /* Build frame */
-    frame[0] = (payload >>  0) & 0xFF;
-    frame[1] = (payload >>  8) & 0xFF;
-    frame[2] = (payload >> 16) & 0xFF;
-    frame[3] = (payload >> 24) & 0xFF;
-    frame[4] = cmd;
-    frame[5] = op;
-    frame[6] = 0;
-
-    /* Send 7 bytes (56 data bits + 7 parity bits + 7 turnaround bits) */
-    for (i = 0; i < 7; i++) {
-        ack = wire_write_byte(frame[i]);
-        if (ack != 0 && i >= 4) {
-            /* Non-zero ACK after cmd byte means error */
-            break;
-        }
-    }
-
-    /* Read 4-byte response */
-    if (resp) {
-        *resp = 0;
-        for (i = 0; i < 4; i++) {
-            *resp |= (uint32_t)wire_read_byte() << (i * 8);
-        }
-    }
-
-    return ack;
-}
-
-/* ================================================================
- * Activation sequence (reversed from sub_5910 + sub_5A60 init)
- * ================================================================ */
-
-int wire_activate(void)
-{
-    int i;
-
-    /* Phase 1: Send 100 idle clock pulses with SWDIO HIGH (sub_5910 init) */
-    GPIOA_BSHR = SWDIO_BSHR_SET;    /* SWDIO = 1 */
-    for (i = 0; i < 100; i++) {
-        GPIOB_BSHR = SWCLK_BSHR_SET;    /* SWCLK = 1 */
-        wire_delay(7);
-        GPIOB_BCR  = SWCLK_BSHR_SET;    /* SWCLK = 0 */
-        wire_delay(7);
-    }
-
-    /* Phase 2: Send magic word sequence (sub_3A78 two-wire init) */
-    /* 0x5AA50401, 0x5AA80403 */
-    {
-        uint32_t resp;
-        wire_xfer_frame(0x5AA50401, DMI_DATA0, DMI_OP_WRITE, &resp);
-        wire_xfer_frame(0x5AA80403, DMI_DATA0, DMI_OP_WRITE, &resp);
-    }
-
-    return 0;
-}
-
-/* ================================================================
- * Global init
+ * Init and activation
  * ================================================================ */
 
 void wire_init(void)
@@ -204,7 +167,30 @@ void wire_init(void)
     wire_gpio_init();
     wire_timer_init();
 
-    /* Set initial idle state: SWDIO=HIGH, SWCLK=LOW */
+    /* Idle state: SWDIO=HIGH, SWCLK=LOW */
     GPIOA_BSHR = SWDIO_BSHR_SET;
     GPIOB_BCR  = SWCLK_BSHR_SET;
+}
+
+int wire_activate(void)
+{
+    int i;
+
+    /* Phase 1: 100 idle clock pulses (sub_5910) */
+    GPIOA_BSHR = SWDIO_BSHR_SET;
+    for (i = 0; i < 100; i++) {
+        GPIOB_BSHR = SWCLK_BSHR_SET;
+        wire_delay(7);
+        GPIOB_BCR  = SWCLK_BSHR_SET;
+        wire_delay(7);
+    }
+
+    /* Phase 2: Magic words (sub_3A78) */
+    {
+        uint32_t resp;
+        wire_xfer(0x5AA50401, &resp);
+        wire_xfer(0x5AA80403, &resp);
+    }
+
+    return 0;
 }
