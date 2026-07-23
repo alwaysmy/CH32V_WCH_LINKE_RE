@@ -16,12 +16,10 @@
 
 #include "wire_phy.h"
 
-/* GPIOA/B register access */
+/* GPIOA register access — both PA5(SWCLK) and PA7(SWDIO) on port A */
 #define GPIOA_BSHR  (*(volatile uint32_t *)0x40010810)
 #define GPIOA_BCR   (*(volatile uint32_t *)0x40010814)
 #define GPIOA_INDR  (*(volatile uint32_t *)0x40010808)
-#define GPIOB_BSHR  (*(volatile uint32_t *)0x40010C10)
-#define GPIOB_BCR   (*(volatile uint32_t *)0x40010C14)
 
 /* Timer CNT register */
 #define TIM2_CNT16  (*(volatile uint16_t *)(0x40000000 + 0x24))
@@ -47,7 +45,7 @@ void wire_write_bit(int bit)
     wire_delay(SWD_BIT_DELAY_TICKS);
 
     /* Phase 1: Clock HIGH */
-    GPIOB_BSHR = SWCLK_BSHR_SET;
+    GPIOA_BSHR = SWCLK_BSHR_SET;
     wire_delay(SWD_BIT_DELAY_TICKS);
 
     /* Phase 2: Clear SWDIO (return to idle low) */
@@ -55,7 +53,7 @@ void wire_write_bit(int bit)
     wire_delay(SWD_BIT_DELAY_TICKS);
 
     /* Phase 3: Clock LOW */
-    GPIOB_BCR  = SWCLK_BSHR_SET;
+    GPIOA_BCR  = SWCLK_BSHR_SET;
     wire_delay(SWD_BIT_DELAY_TICKS);
 }
 
@@ -70,14 +68,14 @@ int wire_read_bit(void)
     wire_delay(SWD_BIT_DELAY_TICKS);
 
     /* Clock HIGH */
-    GPIOB_BSHR = SWCLK_BSHR_SET;
+    GPIOA_BSHR = SWCLK_BSHR_SET;
     wire_delay(SWD_BIT_DELAY_TICKS);
 
     /* Sample */
     bit = (GPIOA_INDR >> SWDIO_BIT) & 1;
 
     /* Clock LOW */
-    GPIOB_BCR  = SWCLK_BSHR_SET;
+    GPIOA_BCR  = SWCLK_BSHR_SET;
     wire_delay(SWD_BIT_DELAY_TICKS);
 
     /* Restore PA3 to PP 50MHz output */
@@ -169,7 +167,7 @@ void wire_init(void)
 
     /* Idle state: SWDIO=HIGH, SWCLK=LOW */
     GPIOA_BSHR = SWDIO_BSHR_SET;
-    GPIOB_BCR  = SWCLK_BSHR_SET;
+    GPIOA_BCR  = SWCLK_BSHR_SET;
 }
 
 int wire_activate(void)
@@ -179,9 +177,9 @@ int wire_activate(void)
     /* Phase 1: 100 idle clock pulses (sub_5910) */
     GPIOA_BSHR = SWDIO_BSHR_SET;
     for (i = 0; i < 100; i++) {
-        GPIOB_BSHR = SWCLK_BSHR_SET;
+        GPIOA_BSHR = SWCLK_BSHR_SET;
         wire_delay(7);
-        GPIOB_BCR  = SWCLK_BSHR_SET;
+        GPIOA_BCR  = SWCLK_BSHR_SET;
         wire_delay(7);
     }
 

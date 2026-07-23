@@ -14,27 +14,23 @@ void config_init(void)
 }
 
 /**
- * @brief  Initialize PA3(SWDIO) + PB1(SWCLK) for two-wire mode
- *         PA3: output push-pull 50MHz
- *         PB1: output push-pull 50MHz
+ * @brief  Initialize PA7(SWDIO) + PA5(SWCLK) for two-wire mode
+ *         Both pins on GPIOA: PA7 push-pull 50MHz, PA5 push-pull 50MHz
  */
 void wire_gpio_init(void)
 {
     GPIO_InitTypeDef g = {0};
 
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
-    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
 
-    /* PA3: SWDIO - push-pull output */
+    /* PA7: SWDIO */
     g.GPIO_Pin   = SWDIO_PIN;
     g.GPIO_Mode  = GPIO_Mode_Out_PP;
     g.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init(SWDIO_PORT, &g);
 
-    /* PB1: SWCLK - push-pull output */
+    /* PA5: SWCLK */
     g.GPIO_Pin   = SWCLK_PIN;
-    g.GPIO_Mode  = GPIO_Mode_Out_PP;
-    g.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init(SWCLK_PORT, &g);
 }
 

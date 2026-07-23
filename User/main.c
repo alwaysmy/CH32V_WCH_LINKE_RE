@@ -34,7 +34,7 @@ int main(void)
 
     /* Two-wire engine init */
     wire_init();
-    printf("wire: PA3=SWDIO PB1=SWCLK init done\r\n");
+    printf("wire: PA7=SWDIO PA5=SWCLK init done\r\n");
 
     /* Activation sequence */
     wire_activate();

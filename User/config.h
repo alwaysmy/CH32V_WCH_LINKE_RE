@@ -15,17 +15,17 @@
  * GPIO Definitions
  * ================================================================ */
 
-/* Two-wire SWD interface */
+/* Two-wire SWD interface (both on GPIOA for atomic BSRR ops) */
 #define SWDIO_PORT              GPIOA
-#define SWDIO_PIN               GPIO_Pin_3          /* PA3 */
-#define SWDIO_BIT               3
-#define SWDIO_BSHR_SET          (1u << SWDIO_BIT)   /* 0x0008 */
-#define SWCLK_PORT              GPIOB
-#define SWCLK_PIN               GPIO_Pin_1          /* PB1 */
-#define SWCLK_BIT               1
-#define SWCLK_BSHR_SET          (1u << SWCLK_BIT)   /* 0x0002 */
+#define SWDIO_PIN               GPIO_Pin_7          /* PA7 */
+#define SWDIO_BIT               7
+#define SWDIO_BSHR_SET          (1u << SWDIO_BIT)   /* 0x0080 */
+#define SWCLK_PORT              GPIOA
+#define SWCLK_PIN               GPIO_Pin_5          /* PA5 */
+#define SWCLK_BIT               5
+#define SWCLK_BSHR_SET          (1u << SWCLK_BIT)   /* 0x0020 */
 
-/* Single-wire DMA-driven interface - uses SWDIO pin (PA3) */
+/* Single-wire DMA-driven interface: PA7 = TIM3_CH2 */
 #define SINGLE_WIRE_PORT        SWDIO_PORT
 #define SINGLE_WIRE_PIN         SWDIO_PIN
 #define SINGLE_WIRE_BIT         SWDIO_BIT
@@ -33,25 +33,12 @@
 /* Timer for two-wire software bit-bang timing */
 #define WIRE_TIM               TIM2
 #define WIRE_TIM_BASE           (0x40000000u)
-#define WIRE_TIM_CNT            (*(volatile uint32_t *)(WIRE_TIM_BASE + 0x24))
 #define WIRE_TIM_CNT16          (*(volatile uint16_t *)(WIRE_TIM_BASE + 0x24))
-#define WIRE_TIM_PSC            (*(volatile uint16_t *)(WIRE_TIM_BASE + 0x28))
-#define WIRE_TIM_ATRLR          (*(volatile uint16_t *)(WIRE_TIM_BASE + 0x2C))
-#define WIRE_TIM_CTLR1          (*(volatile uint16_t *)(WIRE_TIM_BASE + 0x00))
 
-/* Timer for single-wire DMA timing (TIM2 CH4 -> PA3) */
-#define SDIO_WIRE_TIM           TIM2
-#define SDIO_WIRE_TIM_BASE      (0x40000000u)
-#define SDIO_WIRE_TIM_CNT       (*(volatile uint16_t *)(SDIO_WIRE_TIM_BASE + 0x24))
-#define SDIO_WIRE_TIM_PSC       (*(volatile uint16_t *)(SDIO_WIRE_TIM_BASE + 0x28))
-#define SDIO_WIRE_TIM_ATRLR     (*(volatile uint16_t *)(SDIO_WIRE_TIM_BASE + 0x2C))
-#define SDIO_WIRE_TIM_DIER      (*(volatile uint16_t *)(SDIO_WIRE_TIM_BASE + 0x0C))
-
-/* DMA channel for single-wire */
-/* TIM2_UP -> DMA1_Ch2 (or Ch4 depending on mapping) */
-/* CH32V307: TIM2_UP is on DMA1_Ch2 (request 3) */
-#define SDIO_DMA_CHANNEL        DMA1_Channel2
-#define SDIO_DMA_TC_FLAG        DMA1_FLAG_TC2
+/* Timer for single-wire DMA (TIM3 CH2 -> PA7) */
+#define SDIO_DMA_TIM            TIM3
+#define SDIO_DMA_CHANNEL        DMA1_Channel3       /* TIM3_UP -> DMA1_Ch3 */
+#define SDIO_DMA_TC_FLAG        DMA1_FLAG_TC3
 
 /* ================================================================
  * USB Endpoint Configuration (matches LinkE composite device)
