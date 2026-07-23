@@ -1,4 +1,4 @@
-/********************************** (C) COPYRIGHT *******************************
+ï»¿/********************************** (C) COPYRIGHT *******************************
  * File Name          : ch32v30x_usbhs_device.c
  * Author             : WCH
  * Version            : V1.0.0
@@ -141,7 +141,7 @@ const UINT8 MyBOSDesc[] = { 0x05, 0x0f, 0x16, 0x00, 0x02, 0x07, 0x10, 0x02,
         0xff, 0x07, };
 
 /* WinUSB WCID (MS OS 1.0) descriptors */
-/* OS String Descriptor ¡ª index 0xEE, signature "MSFT100" */
+/* OS String Descriptor ï¿½ï¿½ index 0xEE, signature "MSFT100" */
 static const UINT8 MyOSStringDesc[] = {
     0x12, 0x03,
     'M',0x00,'S',0x00,'F',0x00,'T',0x00,'1',0x00,'0',0x00,'0',0x00,
@@ -149,7 +149,7 @@ static const UINT8 MyOSStringDesc[] = {
     0x00    /* bPad */
 };
 
-/* Extended Compat ID Descriptor ¡ª tells Windows to use WinUSB */
+/* Extended Compat ID Descriptor ï¿½ï¿½ tells Windows to use WinUSB */
 static const UINT8 MyWinUSB_CompatID[] = {
     0x28, 0x00, 0x00, 0x00,          /* dwLength = 40 */
     0x00, 0x01,                        /* bcdVersion = 1.00 */
@@ -163,7 +163,7 @@ static const UINT8 MyWinUSB_CompatID[] = {
     0x00,0x00,0x00,0x00,0x00,0x00      /* Reserved(6) */
 };
 
-/* Extended Properties ¡ª DeviceInterfaceGUID for WinUSB */
+/* Extended Properties ï¿½ï¿½ DeviceInterfaceGUID for WinUSB */
 static const UINT8 MyWinUSB_Properties[] = {
     0x8E,0x00,0x00,0x00,              /* dwLength = 142 */
     0x00,0x01,                          /* bcdVersion = 1.00 */
@@ -346,7 +346,7 @@ void USBHS_IRQHandler(void) {
                 switch (USBHS_Dev_SetupReqCode) {
                 case USB_GET_DESCRIPTOR:
                 case 0x20:
-                case 0x01: /* WCID vendor request ¡ª multi-packet continuation */ {
+                case 0x01: /* WCID vendor request ï¿½ï¿½ multi-packet continuation */ {
                     len = USBHS_Dev_SetupReqLen >= USBHS_UEP0_SIZE ?
                             USBHS_UEP0_SIZE : USBHS_Dev_SetupReqLen;
                     memcpy(Ep0Buffer, pDescr, len);
@@ -430,7 +430,7 @@ void USBHS_IRQHandler(void) {
             if ( pMySetupReqPak->bRequestType & 0x40) {
                 /* Vendor request */
                 switch (USBHS_Dev_SetupReqCode) {
-                case 0x01: /* bMS_VendorCode ¡ª WCID */
+                case 0x01: /* bMS_VendorCode ï¿½ï¿½ WCID */
                     if (pMySetupReqPak->wIndex == 0x0004) {
                         pDescr = MyWinUSB_CompatID;
                         len = sizeof(MyWinUSB_CompatID);

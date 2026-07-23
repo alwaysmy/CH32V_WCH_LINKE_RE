@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file    wire_phy.c
  * @brief   Two-wire bit-bang implementation for PA3(SWDIO) + PB1(SWCLK)
  *          Reversed from original LinkE sub_5A60 SWD path + sub_5910 init.

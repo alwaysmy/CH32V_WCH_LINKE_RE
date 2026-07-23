@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file    config.c
  * @brief   Pin and peripheral initialization
  */

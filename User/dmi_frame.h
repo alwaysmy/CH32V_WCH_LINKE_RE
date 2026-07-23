@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file    dmi_frame.h
  * @brief   DMI access layer over WCH two-wire protocol
  *          Convenience wrappers around wire_xfer_frame()

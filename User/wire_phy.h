@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file    wire_phy.h
  * @brief   Two-wire (SWD-like) bit-bang physical layer
  *          PA3=SWDIO, PB1=SWCLK

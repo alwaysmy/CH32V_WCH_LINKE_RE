@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file    main.c
  * @brief   WCH-Link compatible debugger firmware - Phase 1 bring-up
  *          CH32V307VCT6, PA3=SWDIO, PB1=SWCLK

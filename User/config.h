@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file    config.h
  * @brief   WCH-Link compatible debugger - Pin/register/state definitions
  * 

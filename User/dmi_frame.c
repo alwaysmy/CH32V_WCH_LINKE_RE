@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file    dmi_frame.c
  * @brief   DMI access layer - convenience wrappers around wire_phy two-wire engine
  */
