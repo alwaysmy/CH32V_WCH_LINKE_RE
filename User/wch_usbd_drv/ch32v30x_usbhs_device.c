@@ -1,4 +1,4 @@
-﻿/********************************** (C) COPYRIGHT *******************************
+/********************************** (C) COPYRIGHT *******************************
  * File Name          : ch32v30x_usbhs_device.c
  * Author             : WCH
  * Version            : V1.0.0
@@ -48,7 +48,7 @@ u8 EP1_OUT_Flag = 0;
 u8 EP2_OUT_Flag = 0;
 u8 Endp3Busy = 0;
 u8 Flag_LED = 0;
-u8 EP1_Rx_Cnt, EP2_Rx_Cnt;
+u8 EP1_Rx_Cnt, EP2_Rx_Cnt, EP3_Rx_Cnt;
 /******************************************************************************/
 /* WCH-LinkE USB device descriptor (VID=1A86 PID=8012, USB 2.0) */
 UINT8 MyDevDescr[18] = {
@@ -413,6 +413,28 @@ void USBHS_IRQHandler(void) {
                 }
 
             }
+        } else if (end_num == 3) {
+            if (rx_token == PIDhs_IN) {
+                USBHSD->UEP3_TX_LEN = 0;
+                USBHSD->UEP3_TX_CTRL ^= USBHS_EP_T_TOG_1;
+                USBHSD->UEP3_TX_CTRL = (USBHSD->UEP3_TX_CTRL
+                        & (~USBHS_EP_T_RES_MASK)) | USBHS_EP_T_RES_NAK;
+                Endp3Busy = 0;
+            } else if (rx_token == PIDhs_OUT) {
+                if (USBHSD->INT_ST & USBHS_DEV_UIS_TOG_OK) {
+                    USBHSD->UEP3_RX_CTRL ^= USBHS_EP_R_TOG_1;
+                    EP3_Rx_Cnt = USBHSD->RX_LEN;
+                    USBHSD->UEP3_RX_CTRL = (USBHSD->UEP3_RX_CTRL
+                            & (~USBHS_EP_R_RES_MASK)) | USBHS_EP_R_RES_ACK;
+                }
+            }
+        } else if (end_num == 4) {
+            if (rx_token == PIDhs_IN) {
+                USBHSD->UEP4_TX_LEN = 0;
+                USBHSD->UEP4_TX_CTRL ^= USBHS_EP_T_TOG_1;
+                USBHSD->UEP4_TX_CTRL = (USBHSD->UEP4_TX_CTRL
+                        & (~USBHS_EP_T_RES_MASK)) | USBHS_EP_T_RES_NAK;
+            }
         }
         USBHSD->INT_FG = USBHS_TRANSFER_FLAG;
     } else if (USBHS_Int_Flag & USBHS_SETUP_FLAG) {
@@ -445,7 +467,7 @@ void USBHS_IRQHandler(void) {
                     errflag = 0xFF; /* operation failed */
                     break;
                 }
-            } else if ( pMySetupReqPak->bRequestType & 0x20) {
+            } else if ((pMySetupReqPak->bRequestType & USB_REQ_TYP_MASK) == USB_REQ_TYP_CLASS) {
                 /* CDC class request */
                 switch (USBHS_Dev_SetupReqCode) {
                 case 0x20:  /* SET_LINE_CODING - ignore */
@@ -458,6 +480,9 @@ void USBHS_IRQHandler(void) {
                     len = 7;
                     break;
                 case 0x22:  /* SET_CONTROL_LINE_STATE - ACK */
+                    len = 0;
+                    break;
+                case 0x23:  /* CDC_SEND_BREAK - ACK */
                     len = 0;
                     break;
                 default:
@@ -752,7 +777,10 @@ void USBHS_IRQHandler(void) {
         }
         USBHSD->INT_FG = USBHS_SETUP_FLAG;
     } else if (USBHS_Int_Flag & USBHS_DETECT_FLAG) {
+        USBHS_Dev_Config = 0x00;
         USBHS_Dev_Address = 0x00;
+        USBHS_Dev_SleepStatus = 0x00;
+        USBHS_Dev_EnumStatus = 0x00;
         USBHS_Device_Endp_Init(); 
         USBHS_Device_SetAddress(USBHS_Dev_Address); 
         USBHSD->INT_FG = USBHS_DETECT_FLAG;
