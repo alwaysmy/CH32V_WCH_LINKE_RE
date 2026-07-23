@@ -46,9 +46,9 @@
 - 定时器: TIM2, PSC=0, 7 ticks/phase ≈ 146ns @48MHz
 
 ### 单线模式 (WCH_SDIO/SDI, 待实现)
-- DMA: TIM3 CH2 → PA7
-- DMA 通道: DMA1_Channel3
-- 参考: 原版 sub_341A (DMA_CH5 → TIM1_ATRLR)
+- 原版 LinkE: PA9 (TIM1_CH2 PWM), DMA_CH5 → TIM1_ARR, 槽帧(读12/写45/续写37)
+- 本设计: PA7 (TIM3_CH2 PWM), DMA_CH3 → TIM3_ARR
+- 参考: 原版 sub_341A
 
 ## 4. USB 通信协议
 
