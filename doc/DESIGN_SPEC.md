@@ -79,9 +79,11 @@ User/
 
 | 日期 | 变更 |
 |------|------|
+| 07-20 | **协议确认**： wire 格式 = {cmd[6:0], parity} 8-bit MSB first; 魔术字 cmd=0x7E/0x7D; op byte 不上总线 |
+| 07-20 | **wire_phy 重写**： 批量方向切换， 8bit addr + parity → turnaround → ACK(3bit) → data phase |
 | 07-20 | 引脚从 PA3/PB1 改为 PA7/PA5, 单线 PWM 改为 TIM3_CH2 |
 | 07-20 | 物理层协议修正: 32位传输/调用, 非 7 独立字节 (codex 审核) |
 | 07-20 | USB 描述符更新为 WCH-LinkE (VID=1A86/PID=0x8012, 3 接口) |
 | 07-20 | 添加 CDC 类请求处理 + EP3/EP4 ISR (对照官方 CompositeKM) |
 | 07-20 | 全部文件转 UTF-8 编码 |
-| 07-20 | 初始框架: USBHS + 两线引擎, Flash 10.9KB / RAM 2.7KB |
+| 07-20 | 初始框架: USBHS + 两线引擎, Flash 11.4KB / RAM 2.7KB |
