@@ -36,8 +36,7 @@ void wire_gpio_init(void)
 
 /**
  * @brief  Initialize TIM2 for bit-bang timing
- *         HCLK = 96MHz, PSC=9 -> 9.6MHz tick, CNT delay = 7 -> ~0.73us per wait
- *         (Matching original firmware's 7-tick delay)
+ *         APB1=48MHz, PSC=0 -> 48MHz tick, 7 ticks ≈ 146ns per phase
  */
 void wire_timer_init(void)
 {

@@ -1,7 +1,7 @@
 ﻿/**
  * @file    main.c
  * @brief   WCH-Link compatible debugger firmware - Phase 1 bring-up
- *          CH32V307VCT6, PA3=SWDIO, PB1=SWCLK
+ *          CH32V307VCT6, PA7=SWDIO, PA5=SWCLK
  *
  * Phase 1: USBHS enumeration + two-wire engine dmstatus read test
  */
@@ -55,16 +55,19 @@ int main(void)
     } else {
         /* Halt target test */
         printf("wire: halting target...\r\n");
-        dmi_halt_target();
-        Delay_Ms(10);
-        dmstatus = dmi_read_dmstatus();
-        printf("wire: dmstatus after halt = 0x%08lX\r\n", dmstatus);
+        if (dmi_halt_target() == WIRE_OK) {
+            Delay_Ms(10);
+            dmstatus = dmi_read_dmstatus();
+            printf("wire: dmstatus after halt = 0x%08lX\r\n", dmstatus);
 
-        /* Resume target */
-        dmi_resume_target();
-        Delay_Ms(10);
-        dmstatus = dmi_read_dmstatus();
-        printf("wire: dmstatus after resume = 0x%08lX\r\n", dmstatus);
+            /* Resume target */
+            dmi_resume_target();
+            Delay_Ms(10);
+            dmstatus = dmi_read_dmstatus();
+            printf("wire: dmstatus after resume = 0x%08lX\r\n", dmstatus);
+        } else {
+            printf("wire: halt FAILED\r\n");
+        }
     }
 
     printf("=== Phase 1 bring-up complete ===\r\n");

@@ -1,9 +1,9 @@
 ﻿/**
  * @file    config.h
  * @brief   WCH-Link compatible debugger - Pin/register/state definitions
- * 
+ *
  * MCU:    CH32V307VCT6
- * Pins:   PA3=SWDIO, PB1=SWCLK (user design, differs from original LinkE PA13/PA14)
+ * Pins:   PA7=SWDIO, PA5=SWCLK (user design; original LinkE uses PA13/PA14)
  */
 
 #ifndef __CONFIG_H__
