@@ -2,41 +2,35 @@
  * @file    dmi_frame.c
  * @brief   DMI register access over WCH two-wire protocol
  *
- * DMI write = wire_xfer(dmi_addr|write_flag, value, is_write)
- * DMI read  = wire_xfer(dmi_addr|read_flag, 0, is_read, &result)
+ * Wire format (confirmed from sub_5A60 + sub_BF34 reverse engineering):
  *
- * The cmd byte encodes the DMI register address and operation.
- * Exact encoding from EP1 group 0x08 handler (sub_13662) analysis:
- *   cmd = (op << 6) | dmi_addr   -- hypothesis, needs hardware verify
+ *   Address phase (8 bits MSB first):
+ *     bit[7]   = parity of cmd[6:0]
+ *     bit[6:0] = cmd byte (DMI address)
+ *
+ *   The op byte (READ=0x01 / WRITE=0x02) is passed as a1 high byte to
+ *   sub_5A60 and controls the internal read/write branch. It does NOT
+ *   go on the wire directly.
+ *
+ *   A complete DMI write:
+ *     wire_xfer(cmd=dmi_addr, data=value, is_write)
+ *   A complete DMI read:
+ *     wire_xfer(cmd=dmi_addr, data=0, is_read) -> resp
  */
 
 #include "dmi_frame.h"
 #include "wire_phy.h"
 
-/* ================================================================
- * Command byte encoding for address phase
- * NOTE: exact bit layout UNVERIFIED — needs hardware confirmation
- * ================================================================ */
-
-static uint8_t make_cmd(uint8_t dmi_addr, int is_read)
-{
-    /* Simplest encoding: addr in low bits, RnW in bit6 */
-    return ((is_read ? 1u : 0u) << 6) | (dmi_addr & 0x3F);
-}
-
-/* ================================================================
- * DMI operations
- * ================================================================ */
-
 int dmi_write(uint8_t dmi_addr, uint32_t value)
 {
-    return wire_xfer(make_cmd(dmi_addr, 0), value, 0, NULL);
+    /* cmd = DMI address (low 7 bits), op=WRITE handled by wire_xfer */
+    return wire_xfer(dmi_addr & 0x7F, value, 0, NULL);
 }
 
 int dmi_read(uint8_t dmi_addr, uint32_t *value)
 {
     uint32_t resp;
-    int rc = wire_xfer(make_cmd(dmi_addr, 1), 0, 1, &resp);
+    int rc = wire_xfer(dmi_addr & 0x7F, 0, 1, &resp);
     if (rc == WIRE_OK && value) *value = resp;
     return rc;
 }

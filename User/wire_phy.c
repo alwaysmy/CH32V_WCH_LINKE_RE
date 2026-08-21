@@ -122,15 +122,18 @@ int wire_xfer(uint8_t cmd, uint32_t data_out, int is_read, uint32_t *data_in)
     int ack0, ack1, ack2;
     int i;
 
-    /* === Phase 1: Send address/cmd (8 bits MSB first + parity) === */
-    /* Ensure output mode */
+    /* === Phase 1: Send address phase (8 bits MSB first) ===
+     * Wire format: {cmd[6:0], parity} — matches sub_5A60's slli s0,1
+     * The original shifts cmd left by 1, putting the parity in bit0.
+     */
     swdio_to_output();
 
+    uint8_t cmd_parity = wire_parity(cmd & 0x7F, 7);
+    uint8_t addr_byte = (uint8_t)((cmd << 1) | cmd_parity);
+
     for (i = 7; i >= 0; i--) {
-        wire_write_bit((cmd >> i) & 1);
+        wire_write_bit((addr_byte >> i) & 1);
     }
-    /* Parity on 8-bit cmd (matches 0x5B1C XOR loop: a4=8 counter) */
-    wire_write_bit(wire_parity(cmd & 0xFF, 8));
 
     /* === Phase 2: Turnaround — switch SWDIO to input === */
     swdio_to_input();
@@ -209,9 +212,13 @@ int wire_activate(void)
         wire_delay(7);
     }
 
-    /* Magic words via full transactions (sub_3A78) */
-    wire_xfer(0xAB, 0x5AA50401, 0, NULL);   /* write magic 1 */
-    wire_xfer(0xAB, 0x5AA80403, 0, NULL);   /* write magic 2 */
+    /* Magic words via full transactions (sub_3A78 @ 0x3A92):
+     *   frame 1: cmd=0x7E, payload=0x5AA50401
+     *   frame 2: cmd=0x7D, payload=0x5AA80403
+     */
+    uint32_t resp;
+    wire_xfer(0x7E, 0x5AA50401, 0, &resp);
+    wire_xfer(0x7D, 0x5AA80403, 0, &resp);
 
     return 0;
 }
