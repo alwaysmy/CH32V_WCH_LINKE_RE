@@ -135,7 +135,10 @@ int wire_xfer(uint8_t cmd, uint32_t data_out, int is_read, uint32_t *data_in)
 {
     int i;
 
-    /* === Phase 1: Send address phase (8 bits MSB first) === */
+    /* === Phase 1: Send address phase ===
+     * Two-wire: 8 bits MSB first = {(cmd[6:0] << 1) | parity}
+     * Confirmed from sub_5A60 slli s0,1 pattern.
+     */
     swdio_to_output();
 
     uint8_t cmd_parity = wire_parity(cmd & 0x7F, 7);
@@ -145,30 +148,51 @@ int wire_xfer(uint8_t cmd, uint32_t data_out, int is_read, uint32_t *data_in)
         wire_write_bit((addr_byte >> i) & 1);
     }
 
-    /* === Phase 2: Turnaround === */
-    pullup_enable();                    /* hold bus HIGH during turnaround */
+    /* === Phase 2: Turnaround — 3 clock cycles ===
+     * Confirmed from sub_5A60 @ 0x5CE4-0x5D6A:
+     *   Direction switch (CFGHR write, no clocks)
+     *   Wait 7 ticks
+     *   Clock 1: SWCLK HIGH -> wait 7
+     *   Clock 2: SWCLK LOW + SWDIO LOW -> wait 7
+     *   Clock 3: SWCLK HIGH -> SAMPLE INDR immediately after
+     */
+    pullup_enable();
     swdio_to_input();
-    wire_delay(SWD_BIT_DELAY_TICKS);   /* stabilization */
+    wire_delay(SWD_BIT_DELAY_TICKS);   /* stabilization wait */
+
+    /* Clock 1: HIGH */
+    swclk_high();
+    wire_delay(SWD_BIT_DELAY_TICKS);
+    /* Clock 2: LOW + data low */
+    swclk_low();
+    GPIOA_BCR = SWDIO_BSHR_SET;
+    wire_delay(SWD_BIT_DELAY_TICKS);
+    /* Clock 3: HIGH then sample */
+    swclk_high();
+
+    /* Sample response bit on rising edge (matching sub_5A60 @ 0x5D6A) */
+    {
+        volatile uint32_t indr = GPIOA_INDR;
+        /* Original stores to gp-0x7A7 but never reads it back.
+         * We also store but don't branch. Matching original behavior. */
+        /* ack_bit = (indr >> SWDIO_BIT) & 1; -- stored but unused */
+        (void)indr;
+    }
+
+    swclk_low();
     wire_delay(SWD_BIT_DELAY_TICKS);
 
-    /* === Phase 3: Read 3-bit ACK === */
-    /* ACK encoding: 001=OK(1), 010=WAIT(2), 100=FAULT(4) */
-    int ack = 0;
-    for (i = 0; i < 3; i++) {
-        ack |= sample_bit() << i;
-    }
-
-    if (ack != 1) {   /* not ACK_OK */
-        swdio_to_output();
-        pullup_disable();               /* restore for next TX */
-        return (ack == WIRE_ACK_WAIT) ? WIRE_ACK_WAIT : WIRE_ACK_FAULT;
-    }
+    /* NOTE: No ACK checking! The original firmware samples a bit and
+     * stores it but NEVER reads it back or branches on it.
+     * Verified: gp-0x7A7 is write-only in the entire firmware binary. */
 
     if (is_read) {
-        /* === Phase 4a: Read 32-bit data + parity (MSB first) === */
+        /* === Read 32-bit data + parity (MSB first) ===
+         * Continue clocking and sampling like the turnaround's last edge.
+         */
         uint32_t resp = 0;
         for (i = 0; i < 32; i++) {
-            resp = (resp << 1) | (uint32_t)sample_bit();
+            resp = (resp << 1) | sample_bit();
         }
         int rx_parity = sample_bit();
 
@@ -181,9 +205,9 @@ int wire_xfer(uint8_t cmd, uint32_t data_out, int is_read, uint32_t *data_in)
 
         if (data_in) *data_in = resp;
     } else {
-        /* === Phase 4b: Turnaround back, TX 32-bit + parity (MSB first) === */
+        /* === Write 32-bit data + parity (MSB first) === */
         swdio_to_output();
-        pullup_disable();               /* disable before driving */
+        pullup_disable();
         wire_delay(SWD_BIT_DELAY_TICKS);
 
         for (i = 31; i >= 0; i--) {
