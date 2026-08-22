@@ -18,6 +18,12 @@ void wire_gpio_init(void)
 
     g.GPIO_Pin   = SWCLK_PIN;
     GPIO_Init(SWCLK_PORT, &g);
+
+    /* PA6: Pull-up assist (connects to PA7 via 1K resistor)
+     * Start as floating input (inactive). Enabled during RX/turnaround. */
+    g.GPIO_Pin   = PULLUP_PIN;
+    g.GPIO_Mode  = GPIO_Mode_IN_FLOATING;
+    GPIO_Init(PULLUP_PORT, &g);
 }
 
 /**

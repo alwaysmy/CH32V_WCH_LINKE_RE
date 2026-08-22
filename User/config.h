@@ -24,6 +24,16 @@
 #define SWCLK_BIT               5
 #define SWCLK_BSHR_SET          (1u << SWCLK_BIT)   /* 0x0020 */
 
+/* Pull-up assist pin: PA6, connected to SWDIO via 1K resistor
+ * (mimics original LinkE PC6+1K->SWDIO design)
+ * During turnaround/RX: PA6 = output HIGH (provides pull-up)
+ * During TX: PA6 = floating input (no interference)
+ */
+#define PULLUP_PORT             GPIOA
+#define PULLUP_PIN              GPIO_Pin_6          /* PA6 */
+#define PULLUP_BIT              6
+#define PULLUP_BSHR_SET         (1u << PULLUP_BIT)  /* 0x0040 */
+
 /* Single-wire uses SWDIO pin (PA7) with TIM3_CH2 PWM (TODO) */
 #define SINGLE_WIRE_BIT         SWDIO_BIT
 

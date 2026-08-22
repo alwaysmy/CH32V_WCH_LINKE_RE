@@ -18,6 +18,7 @@
 #include "dmi_frame.h"
 #include "cmd_parser.h"
 #include "sdi_printf.h"
+#include "dap_handler.h"
 
 /* Extern from usbhs_device.c */
 extern u8 EP2_OUT_Flag;
@@ -64,10 +65,24 @@ int main(void)
 
     /* Main loop — task scheduler matching original firmware structure */
     while (1) {
-        /* Task 1: EP1 command parser (81/82 vendor protocol) */
+        /* Task 1: EP1/EP2 command processing */
         if (EP2_OUT_Flag) {
             EP2_OUT_Flag = 0;
-            cmd_parser_process(Ep2Buffer, EP2_Rx_Cnt);
+            uint8_t resp_buf[64];
+            uint8_t resp_len = 0;
+
+            if (Ep2Buffer[0] == 0x81) {
+                /* Vendor command protocol */
+                cmd_parser_process(Ep2Buffer, EP2_Rx_Cnt);
+            } else if (Ep2Buffer[0] <= 0x1D) {
+                /* CMSIS-DAP command */
+                dap_process(Ep2Buffer, EP2_Rx_Cnt, resp_buf, &resp_len);
+                /* Send response via EP2 IN */
+                memcpy(&Ep2Buffer[64], resp_buf, resp_len);
+                USBHSD->UEP2_TX_LEN = resp_len;
+                USBHSD->UEP2_TX_CTRL = (USBHSD->UEP2_TX_CTRL & ~USBHS_EP_T_RES_MASK)
+                                        | USBHS_EP_T_RES_ACK;
+            }
         }
 
         /* Task 2: SDI printf forwarding */

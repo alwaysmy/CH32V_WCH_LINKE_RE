@@ -89,18 +89,17 @@ static void handle_group_08(uint8_t *buf)
                        ((uint32_t)buf[6]<<8)|buf[7];
     uint8_t dmi_addr = buf[3];
     uint8_t op = buf[8];
-    int rc;
     uint32_t resp = 0;
 
     if (mode_flags & 0x01) {
         /* Single-wire mode */
-        rc = sdio_xfer(dmi_addr, payload, &resp);
+        sdio_xfer(dmi_addr, payload, &resp);
     } else {
         /* Two-wire mode */
         if (op == DMI_OP_READ)
-            rc = dmi_read(dmi_addr, &resp);
+            dmi_read(dmi_addr, &resp);
         else
-            rc = dmi_write(dmi_addr, payload);
+            dmi_write(dmi_addr, payload);
     }
 
     /* Build response: echo + result BE */

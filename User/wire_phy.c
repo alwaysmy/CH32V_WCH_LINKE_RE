@@ -59,6 +59,24 @@ static inline void swdio_drive(int bit)
 static inline void swclk_high(void) { GPIOA_BSHR = SWCLK_BSHR_SET; }
 static inline void swclk_low(void)  { GPIOA_BCR  = SWCLK_BSHR_SET; }
 
+/* Pull-up assist (PA6): enable = output HIGH, disable = floating input */
+#define PULLUP_BSHR  (*(volatile uint32_t *)0x40010810)
+#define GPIOA_CFGLR_REG  (*(volatile uint32_t *)0x40010800)
+
+static inline void pullup_enable(void)
+{
+    /* PA6: output push-pull HIGH (provides pull-up through 1K to SWDIO)
+     * PA6 is at CFGLR bits 24-27 */
+    GPIOA_CFGLR_REG = (GPIOA_CFGLR_REG & ~(0xFuL << 24)) | (0x3uL << 24);
+    PULLUP_BSHR = (1u << 6);    /* PA6 HIGH */
+}
+
+static inline void pullup_disable(void)
+{
+    /* PA6: floating input (no interference during TX) */
+    GPIOA_CFGLR_REG = (GPIOA_CFGLR_REG & ~(0xFuL << 24)) | (0x4uL << 24);
+}
+
 /* ================================================================
  * Primitives
  * ================================================================ */
@@ -128,6 +146,7 @@ int wire_xfer(uint8_t cmd, uint32_t data_out, int is_read, uint32_t *data_in)
     }
 
     /* === Phase 2: Turnaround === */
+    pullup_enable();                    /* hold bus HIGH during turnaround */
     swdio_to_input();
     wire_delay(SWD_BIT_DELAY_TICKS);   /* stabilization */
     wire_delay(SWD_BIT_DELAY_TICKS);
@@ -141,6 +160,7 @@ int wire_xfer(uint8_t cmd, uint32_t data_out, int is_read, uint32_t *data_in)
 
     if (ack != 1) {   /* not ACK_OK */
         swdio_to_output();
+        pullup_disable();               /* restore for next TX */
         return (ack == WIRE_ACK_WAIT) ? WIRE_ACK_WAIT : WIRE_ACK_FAULT;
     }
 
@@ -152,16 +172,18 @@ int wire_xfer(uint8_t cmd, uint32_t data_out, int is_read, uint32_t *data_in)
         }
         int rx_parity = sample_bit();
 
+        swdio_to_output();
+        pullup_disable();
+
         if (rx_parity != wire_parity(resp, 32)) {
-            swdio_to_output();
             return WIRE_PARITY_ERR;
         }
 
         if (data_in) *data_in = resp;
-        swdio_to_output();
     } else {
         /* === Phase 4b: Turnaround back, TX 32-bit + parity (MSB first) === */
         swdio_to_output();
+        pullup_disable();               /* disable before driving */
         wire_delay(SWD_BIT_DELAY_TICKS);
 
         for (i = 31; i >= 0; i--) {

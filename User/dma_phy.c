@@ -141,6 +141,12 @@ static uint32_t sdio_read_response(void)
 
     pa7_mode(0x7);                      /* AF open-drain */
 
+    /* Enable pull-up assist (PA6 HIGH through 1K to PA7)
+     * This provides the bus-high level when we release the open-drain pin.
+     * Without this, the line would float and target couldn't signal. */
+    GPIOA->CFGLR = (GPIOA->CFGLR & ~(0xFuL << 24)) | (0x3uL << 24);
+    *(volatile uint32_t *)0x40010810 = (1u << 6);  /* PA6 = HIGH */
+
     for (i = 31; i >= 0; i--) {
         /* Start pulse: pull low ~2 ticks */
         GPIOA_BCR_REG = SWDIO_BSHR_SET;
@@ -168,6 +174,10 @@ static uint32_t sdio_read_response(void)
     }
 
     pa7_mode(0xB);                      /* restore AF push-pull */
+
+    /* Disable pull-up assist (PA6 back to floating input) */
+    GPIOA->CFGLR = (GPIOA->CFGLR & ~(0xFuL << 24)) | (0x4uL << 24);
+
     return result;
 }
 
