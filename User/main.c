@@ -49,8 +49,10 @@ int main(void)
     /* Single-wire DMA engine init + magic words */
     sdio_init();
     printf("sdio: single-wire DMA init\r\n");
-    sdio_activate();
-    printf("sdio: activation sent\r\n");
+    /* NOTE: sdio_activate() sends magic words via DMA. This is a different
+     * protocol from two-wire. Uncomment only when testing single-wire:
+     * sdio_activate();
+     */
 
     /* Verify target communication via dmstatus read */
     dmstatus = 0;
@@ -68,7 +70,7 @@ int main(void)
         /* Task 1: EP1/EP2 command processing */
         if (EP2_OUT_Flag) {
             EP2_OUT_Flag = 0;
-            uint8_t resp_buf[64];
+            static uint8_t resp_buf[128];  /* static: large enough for DAP Transfer */
             uint8_t resp_len = 0;
 
             if (Ep2Buffer[0] == 0x81) {

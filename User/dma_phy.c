@@ -53,6 +53,12 @@ void sdio_init(void)
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_TIM8, ENABLE);
     RCC_AHBPeriphClockCmd(RCC_AHBPeriph_DMA1, ENABLE);
 
+    /* TIM8: configure for RX bit timing (PSC=17 matching original) */
+    TIM8x->PSC   = SDIO_PSC;
+    TIM8x->ATRLR = 0xFFFF;      /* free-running */
+    TIM8x->CNT   = 0;
+    TIM8x->CTLR1 |= 0x01;       /* CEN: enable counter */
+
     /* TIM3: PSC=17, free-running for DMA-triggered PWM */
     TIM3x->PSC   = SDIO_PSC;
     TIM3x->ATRLR = ARR_BIT1;

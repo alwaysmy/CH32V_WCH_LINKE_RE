@@ -5,20 +5,14 @@
  * Transaction format (ALL verified from sub_5A60 disassembly):
  *
  *   TX address: {cmd[6:0], 0} = (cmd << 1), 8 bits MSB first.
- *     No parity bit. slli s0,1 shifts left, LSB fills with zero.
- *     The XOR loop at 0x5B1C is dead code (result never used).
  *
- *   Turnaround: direction switch -> wait7 -> CLK_HIGH -> wait7 ->
- *               CLK_LOW+DATA_LOW -> wait7 -> CLK_HIGH -> sample immediately
- *               (3 clock cycles, no delay between CLK_HIGH and sample)
+ *   Turnaround: 3 clock cycles, sample immediately after last CLK_HIGH.
  *
  *   RX data: 32 bits MSB first + 1 bit. No parity verification.
- *     Original samples bits but does not check parity.
  *
- *   TX data: 32 bits MSB first + 1 bit.
+ *   TX data: 32 bits MSB first + parity bit.
  *
- *   No START/STOP conditions. No ACK checking (gp-0x7A7 write-only).
- *   No retry mechanism found in firmware.
+ *   No START/STOP conditions. No ACK checking. No retry mechanism.
  */
 
 #include "wire_phy.h"
@@ -63,7 +57,7 @@ static inline void pullup_enable(void)
 {
     /* PA6: CFGLR bits 24-27, set to PP output */
     GPIOA->CFGLR = (GPIOA->CFGLR & ~(0xFuL << 24)) | (0x3uL << 24);
-    GPIOA_BSHR = (1u << 6);    /* PA6 HIGH */
+    GPIOA_BSHR = PULLUP_BSHR_SET;    /* PA6 HIGH */
 }
 
 static inline void pullup_disable(void)
@@ -105,6 +99,7 @@ static int sample_bit(void)
 {
     int bit;
     swclk_high();
+    __asm__ volatile ("" ::: "memory");   /* prevent reordering */
     bit = (GPIOA_INDR >> SWDIO_BIT) & 1;   /* sample IMMEDIATELY after high */
     wire_delay(SWD_BIT_DELAY_TICKS);
     swclk_low();
