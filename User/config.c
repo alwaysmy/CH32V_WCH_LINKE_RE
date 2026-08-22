@@ -5,38 +5,24 @@
 
 #include "config.h"
 
-link_state_t *g_state = (link_state_t *)0x200003AC;
-
-void config_init(void)
-{
-    /* System already initialized by SystemInit() */
-    /* g_state points to the 0x70-byte state block (BSS zeroed) */
-}
-
-/**
- * @brief  Initialize PA7(SWDIO) + PA5(SWCLK) for two-wire mode
- *         Both pins on GPIOA: PA7 push-pull 50MHz, PA5 push-pull 50MHz
- */
 void wire_gpio_init(void)
 {
     GPIO_InitTypeDef g = {0};
 
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
 
-    /* PA7: SWDIO */
     g.GPIO_Pin   = SWDIO_PIN;
     g.GPIO_Mode  = GPIO_Mode_Out_PP;
     g.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init(SWDIO_PORT, &g);
 
-    /* PA5: SWCLK */
     g.GPIO_Pin   = SWCLK_PIN;
     GPIO_Init(SWCLK_PORT, &g);
 }
 
 /**
- * @brief  Initialize TIM2 for bit-bang timing
- *         APB1=48MHz, PSC=0 -> 48MHz tick, 7 ticks ≈ 146ns per phase
+ * TIM2 for bit-bang timing: APB1=48MHz, PSC=0 -> 20.8ns/tick.
+ * 7 ticks per phase ≈ 146ns. Full bit ≈ 583ns (~1.7MHz).
  */
 void wire_timer_init(void)
 {
@@ -44,9 +30,9 @@ void wire_timer_init(void)
 
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM2, ENABLE);
 
-    tim.TIM_Prescaler         = 0;         /* 48MHz / (0+1) = 48MHz -> 20.8ns/tick */
+    tim.TIM_Prescaler         = 0;
     tim.TIM_CounterMode       = TIM_CounterMode_Up;
-    tim.TIM_Period            = 0xFFFF;    /* free-running */
+    tim.TIM_Period            = 0xFFFF;
     tim.TIM_ClockDivision     = TIM_CKD_DIV1;
     TIM_TimeBaseInit(TIM2, &tim);
     TIM_Cmd(TIM2, ENABLE);
