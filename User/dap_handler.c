@@ -23,17 +23,18 @@
 #include "dmi_frame.h"
 #include <string.h>
 
-/* DAP command IDs (from CMSIS-DAP spec and jump table at 0x1C7E4) */
+/* DAP command IDs — standard CMSIS-DAP (OpenOCD compatible) */
 #define DAP_INFO            0x00
 #define DAP_HOST_STATUS     0x01
 #define DAP_CONNECT         0x02
 #define DAP_DISCONNECT      0x03
 #define DAP_WRITE_ABORT     0x04
 #define DAP_TRANSFER        0x05
-#define DAP_DELAY           0x06   /* Note: original uses different ID */
-#define DAP_RESET_TARGET    0x07   /* Note: original uses different ID */
-#define DAP_TRANSFER_BLOCK  0x08
+#define DAP_TRANSFER_BLOCK  0x06
 #define DAP_SWD_CONFIGURE   0x13
+/* Note: no separate Delay/ResetTarget in CMSIS-DAP spec.
+ * Delay is done via DAP_Delay(0x06=TransferBlock in original WCH table).
+ * Reset is handled through DP CTRL/STAT write or vendor command. */
 
 /* Transfer request bits */
 #define TR_APnDP            (1u << 2)
@@ -165,58 +166,43 @@ static int swd_reg_write(uint8_t addr, uint32_t data)
 static void handle_transfer(const uint8_t *req, uint8_t req_len,
                             uint8_t *resp, uint8_t *resp_len)
 {
-    uint8_t count = req[2];       /* number of transfers */
+    /* Response format: [echo][count][status][read_data...]
+     * Read data starts at resp[3], 4 bytes LE per read.
+     */
+    uint8_t count = req[2];
     const uint8_t *req_ptr = &req[3];
-    uint8_t *resp_ptr = &resp[2];
+    uint8_t *rd_ptr = &resp[3];         /* read data output pointer */
     uint8_t done = 0;
-    uint8_t last_ack = 0;
+    uint8_t last_ack = DAP_TRANSFER_OK;
 
     for (uint8_t i = 0; i < count && req_ptr < req + req_len; i++) {
-        uint8_t tr = *req_ptr++;    /* transfer request byte */
-        uint32_t data = 0;
+        uint8_t tr = *req_ptr++;
+        uint32_t data;
         int ack;
 
         if (!(tr & TR_RnW)) {
-            /* Write operation: next 4 bytes are data (LE) */
             if (req_ptr + 4 > req + req_len) break;
-            data = (uint32_t)req_ptr[0] | ((uint32_t)req_ptr[1] << 8) |
-                   ((uint32_t)req_ptr[2] << 16) | ((uint32_t)req_ptr[3] << 24);
+            data = req_ptr[0] | ((uint32_t)req_ptr[1]<<8) |
+                   ((uint32_t)req_ptr[2]<<16) | ((uint32_t)req_ptr[3]<<24);
             req_ptr += 4;
-
             ack = swd_reg_write(tr, data);
         } else {
-            /* Read operation: response data appended */
             ack = swd_reg_read(tr, &data);
-
-            /* Append 4-byte LE data to response */
-            *resp_ptr++ = data & 0xFF;
-            *resp_ptr++ = (data >> 8) & 0xFF;
-            *resp_ptr++ = (data >> 16) & 0xFF;
-            *resp_ptr++ = (data >> 24) & 0xFF;
+            rd_ptr[0] = data & 0xFF;
+            rd_ptr[1] = (data >> 8) & 0xFF;
+            rd_ptr[2] = (data >> 16) & 0xFF;
+            rd_ptr[3] = (data >> 24) & 0xFF;
+            rd_ptr += 4;
         }
 
         last_ack = ack;
-        if (ack != DAP_TRANSFER_OK) break;  /* stop on error */
         done++;
+        if (ack != DAP_TRANSFER_OK) break;   /* stop on WAIT/FAULT */
     }
 
-    resp[1] = done;          /* completed transfers */
-    resp[2] = last_ack;      /* final status */
-    *resp_len = 3 + (done > 0 && count > 0 ?
-                     (req[2] == done ? 0 : 0) : 0);   /* base len */
-
-    /* Calculate actual response length including read data */
-    /* Each read contributes 4 extra bytes */
-    uint8_t reads = 0;
-    const uint8_t *p = &req[3];
-    for (uint8_t i = 0; i < done; i++) {
-        if (*p & TR_RnW) reads++;
-        p += (*p & TR_RnW) ? 1 : 5;
-    }
-    *resp_len = 2 + (reads * 4);
-    if (*resp_len < 3) *resp_len = 3;   /* minimum: echo+count+status */
-    /* Actually we need to place status AFTER all read data per CMSIS-DAP spec */
-    /* But simpler implementations put it at [2]. Keep as-is for now. */
+    resp[1] = done;      /* number of completed transfers */
+    resp[2] = last_ack;  /* final status */
+    *resp_len = (uint8_t)(rd_ptr - resp);   /* total bytes written */
 }
 
 /* ================================================================
@@ -291,20 +277,6 @@ void dap_process(uint8_t *req, uint8_t req_len, uint8_t *resp, uint8_t *resp_len
 
     case DAP_WRITE_ABORT:
         resp[1] = DAP_TRANSFER_OK;
-        *resp_len = 2;
-        break;
-
-    case DAP_DELAY:
-        if (req_len >= 3) {
-            Delay_Us((uint16_t)(req[1] | (req[2] << 8)));
-        }
-        break;
-
-    case DAP_RESET_TARGET:
-        dmi_write(DMI_DMCONTROL, 0x00000003u);
-        Delay_Ms(10);
-        dmi_write(DMI_DMCONTROL, 0x00000001u);
-        resp[1] = 0x00;
         *resp_len = 2;
         break;
 

@@ -39,7 +39,8 @@ static uint16_t slot_table[SLOT_BUF_SIZE] __attribute__((aligned(4)));
 
 static void pa7_mode(uint8_t cfg)
 {
-    GPIOA->CFGHR = (GPIOA->CFGHR & ~(0xFuL << 28)) | ((uint32_t)(cfg & 0xF) << 28);
+    /* PA7 is pin 7: uses GPIOA_CFGLR bits [31:28] (NOT CFGHR!) */
+    GPIOA->CFGLR = (GPIOA->CFGLR & ~(0xFuL << 28)) | ((uint32_t)(cfg & 0xF) << 28);
 }
 
 /* ================================================================
@@ -49,6 +50,7 @@ static void pa7_mode(uint8_t cfg)
 void sdio_init(void)
 {
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM3, ENABLE);
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_TIM8, ENABLE);
     RCC_AHBPeriphClockCmd(RCC_AHBPeriph_DMA1, ENABLE);
 
     /* TIM3: PSC=17, free-running for DMA-triggered PWM */

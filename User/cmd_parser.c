@@ -149,82 +149,48 @@ static void handle_group_0C(uint8_t *buf)
 }
 
 /**
- * Group 0x0D: Control family (26+ sub-commands)
- * buf[3] = sub-command
+ * Group 0x0D: Control family
+ * Returns 1 if response was already sent, 0 if caller should send default.
  */
-static void handle_group_0D(uint8_t *buf)
+static int handle_group_0D(uint8_t *buf)
 {
     switch (buf[3]) {
     case 0x01:  /* GetDeviceVersion */
-        /* Clear session state */
         session_active = 0;
         sdi_fwd_enable = 0;
         mode_flags = 0;
-        /* Response: 82 0D 04 02 <ver> <var> 00 */
-        cmd_buf[0] = 0x82;
-        cmd_buf[1] = 0x0D;
-        cmd_buf[2] = 4;
-        cmd_buf[3] = 0x02;
-        cmd_buf[4] = 38;                /* version 38 = v2.18 */
-        cmd_buf[5] = 0x12;              /* variant = LinkE */
-        cmd_buf[6] = 0;
+        cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D;
+        cmd_buf[2] = 4; cmd_buf[3] = 0x02;
+        cmd_buf[4] = 38; cmd_buf[5] = 0x12; cmd_buf[6] = 0;
         send_response(7);
-        return;
+        return 1;
 
-    case 0x02:  /* SetChipType / GetLinkedMCUID (attach) */
+    case 0x02: { /* SetChipType / attach */
+        uint32_t resp = 0;
         chip_variant = buf[3];
         session_active = 1;
-        /* Try reading ChipID via DMI */
-        {
-            uint32_t resp = 0;
-            dmi_read(0x11, &resp);      /* read dmstatus as probe */
-            cmd_buf[3] = buf[3];       /* echo chip type */
-            cmd_buf[4] = (resp >> 24)&0xFF;
-            cmd_buf[5] = (resp >> 16)&0xFF;
-            cmd_buf[6] = (resp >> 8)&0xFF;
-            cmd_buf[7] = resp&0xFF;
-            cmd_buf[2] = 1;
-            send_response(8);
-        }
-        return;
+        dmi_read(DMI_DMSTATUS, &resp);
+        cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D;
+        cmd_buf[2] = 1; cmd_buf[3] = buf[3];
+        cmd_buf[4] = (resp>>24)&0xFF; cmd_buf[5]=(resp>>16)&0xFF;
+        cmd_buf[6] = (resp>>8)&0xFF; cmd_buf[7]=resp&0xFF;
+        send_response(8);
+        return 1;
+    }
 
-    case 0x09:  /* Opt33VOut(1): PA5=0 (low-active) */
-        /* On our board PA5=SWCLK! Skip power control. */
-        break;
-    case 0x0A:  /* Opt33VOut(0): PA5=1 */
-        break;
-
-    case 0x13:  /* SetRSTPin(0) */
-    case 0x14:  /* SetRSTPin(1) */
-    case 0x15:  /* SetRSTPin Hi-Z */
-        /* TODO: implement with actual RST pin */
-        break;
-
-    case 0xEE:  /* SDI control */
+    case 0xEE:
         switch (buf[4]) {
-        case 0x00:  /* Enable forwarding */
-            sdi_fwd_enable = 1;
-            break;
-        case 0x01:  /* Disable forwarding */
-            sdi_fwd_enable = 0;
-            break;
-        case 0x02:  /* 1-line mode */
-            mode_flags &= ~0x80;
-            break;
-        case 0x03:  /* 2-line mode */
-            mode_flags |= 0x80;
-            break;
+        case 0x00: sdi_fwd_enable = 1; break;
+        case 0x01: sdi_fwd_enable = 0; break;
+        case 0x02: mode_flags &= ~0x80; break;
+        case 0x03: mode_flags |= 0x80; break;
         }
-        break;
-
-    case 0xFC:  /* SetClearFlashPara */
-        /* Store flash erase parameter */
         break;
 
     default:
         break;
     }
-    default_response(0x0D);
+    return 0;   /* caller sends default_response */
 }
 
 /**
@@ -260,16 +226,16 @@ void cmd_parser_process(uint8_t *buf, uint8_t len)
 
     switch (group) {
     case 0x01:  handle_group_01(buf);     break;
-    case 0x02:  default_response(0x02);   break;  /* TODO: Program family */
-    case 0x03:  default_response(0x03);   break;  /* TODO: Read memory */
-    case 0x06:  default_response(0x06);   break;  /* TODO: Protection */
-    case 0x08:  handle_group_08(buf);     break;
+    case 0x02:  default_response(0x02);   break;
+    case 0x03:  default_response(0x03);   break;
+    case 0x06:  default_response(0x06);   break;
+    case 0x08:  handle_group_08(buf);     return;  /* sends own response */
     case 0x0B:  handle_group_0B(buf);     break;
     case 0x0C:  handle_group_0C(buf);     break;
-    case 0x0D:  handle_group_0D(buf);     break;
-    case 0x0E:  default_response(0x0E);   break;  /* TODO: DisableDebug */
-    case 0x0F:  default_response(0x0F);   break;  /* TODO: Mode/IAP */
-    case 0x11:  handle_group_0D(buf);     break;  /* Attach uses same path */
+    case 0x0D:  if (handle_group_0D(buf)) return;  /* may send own */
+                default_response(0x0D);   break;
+    case 0x0E:  default_response(0x0E);   break;
+    case 0x0F:  default_response(0x0F);   break;
     case 0xFE:  handle_group_FE(buf);     break;
     case 0xFF:  default_response(0xFF);   break;
     default:    default_response(group);  break;
