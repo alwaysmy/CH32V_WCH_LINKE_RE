@@ -166,14 +166,26 @@ static int swd_reg_write(uint8_t addr, uint32_t data)
 static void handle_transfer(const uint8_t *req, uint8_t req_len,
                             uint8_t *resp, uint8_t *resp_len)
 {
-    /* Response format: [echo][count][status][read_data...]
-     * Read data starts at resp[3], 4 bytes LE per read.
+    /* CONFIRMED from sub_17B92 @ 0x181FE-0x18218:
+     *
+     * Response format: [count][status][read_data_0][read_data_1]...
+     *   resp[0] = count of completed transfers (written at exit)
+     *   resp[1] = final status/ACK byte (written at exit)  
+     *   resp[2..]: read data, 4 bytes LE per read transfer
+     *
+     * Original code:
+     *   sb a5(=s0+0xB count), 0x41(s2)    -> resp[0]
+     *   sb a5(=s0+0xC status), 0x42(s2)   -> resp[1]
+     *   s1 = data_ptr - (resp_base+1), & 0xFF -> total length
      */
+
     uint8_t count = req[2];
     const uint8_t *req_ptr = &req[3];
-    uint8_t *rd_ptr = &resp[3];         /* read data output pointer */
     uint8_t done = 0;
     uint8_t last_ack = DAP_TRANSFER_OK;
+
+    /* Read data starts after count and status bytes */
+    uint8_t *rd_ptr = &resp[2];
 
     for (uint8_t i = 0; i < count && req_ptr < req + req_len; i++) {
         uint8_t tr = *req_ptr++;
@@ -181,12 +193,14 @@ static void handle_transfer(const uint8_t *req, uint8_t req_len,
         int ack;
 
         if (!(tr & TR_RnW)) {
+            /* Write transfer: next 4 bytes are data (LE) */
             if (req_ptr + 4 > req + req_len) break;
-            data = req_ptr[0] | ((uint32_t)req_ptr[1]<<8) |
+            data = (uint32_t)req_ptr[0] | ((uint32_t)req_ptr[1]<<8) |
                    ((uint32_t)req_ptr[2]<<16) | ((uint32_t)req_ptr[3]<<24);
             req_ptr += 4;
             ack = swd_reg_write(tr, data);
         } else {
+            /* Read transfer: append 4-byte LE data to response */
             ack = swd_reg_read(tr, &data);
             rd_ptr[0] = data & 0xFF;
             rd_ptr[1] = (data >> 8) & 0xFF;
@@ -200,9 +214,10 @@ static void handle_transfer(const uint8_t *req, uint8_t req_len,
         if (ack != DAP_TRANSFER_OK) break;   /* stop on WAIT/FAULT */
     }
 
-    resp[1] = done;      /* number of completed transfers */
-    resp[2] = last_ack;  /* final status */
-    *resp_len = (uint8_t)(rd_ptr - resp);   /* total bytes written */
+    /* Write count and status AFTER all transfers */
+    resp[0] = done;       /* number of completed transfers */
+    resp[1] = last_ack;   /* final status */
+    *resp_len = 2 + (uint8_t)(rd_ptr - &resp[2]);   /* total response length */
 }
 
 /* ================================================================
