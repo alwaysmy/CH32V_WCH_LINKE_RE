@@ -74,6 +74,7 @@ set(SRC_FILES
 "${CMAKE_CURRENT_SOURCE_DIR}/User/cmd_parser.c"
 "${CMAKE_CURRENT_SOURCE_DIR}/User/sdi_printf.c"
 "${CMAKE_CURRENT_SOURCE_DIR}/User/dap_handler.c"
+"${CMAKE_CURRENT_SOURCE_DIR}/User/flash_prog.c"
 "${CMAKE_CURRENT_SOURCE_DIR}/User/system_ch32v30x.c"
 "${CMAKE_CURRENT_SOURCE_DIR}/Startup/startup_ch32v30x_D8C.S"
 "${CMAKE_CURRENT_SOURCE_DIR}/Peripheral/src/ch32v30x_adc.c"
