@@ -55,7 +55,8 @@ int main(void)
         if (EP1_OUT_Flag) {
             EP1_OUT_Flag = 0;
             if (Ep1Buffer[0] == 0x81u) {
-                cmd_parser_process(Ep1Buffer, EP1_Rx_Cnt);   /* 应答经 EP1 IN */
+                g_vendor_resp_ep = 1;                        /* 应答 EP1 IN */
+                cmd_parser_process(Ep1Buffer, EP1_Rx_Cnt);
             }
             /* ISR 处理 EP1 OUT 后置 NAK, 处理完必须重新挂载 */
             USBHSD->UEP1_RX_CTRL = (USBHSD->UEP1_RX_CTRL & ~USBHS_EP_R_RES_MASK)
@@ -69,8 +70,11 @@ int main(void)
 
             EP2_OUT_Flag = 0;
 
-            if (Ep2Buffer[0] == 0x81u) {
-                /* 兼容路径: 复合配置下无 EP1 OUT, vendor 包也走 EP2 OUT, 应答 EP3 IN */
+            if (USBHS_Dev_Config == 2u) {
+                /* 原生配置下 EP2 OUT = 下载 bulk 数据流 (Phase 2: ramcode 通道), 暂丢弃 */
+            } else if (Ep2Buffer[0] == 0x81u) {
+                /* 复合配置: vendor 包走 EP2 OUT (WinUSB IF0), 应答 EP3 IN */
+                g_vendor_resp_ep = 3;
                 cmd_parser_process(Ep2Buffer, EP2_Rx_Cnt);
             } else if (Ep2Buffer[0] <= 0x1Du) {
                 dap_process(Ep2Buffer, EP2_Rx_Cnt, resp_buf, &resp_len);

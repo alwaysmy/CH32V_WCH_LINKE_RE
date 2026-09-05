@@ -27,17 +27,27 @@ static uint8_t cmd_buf[64];
 #define TARGET_CHIPID_ADDR      0x1FFFF704uL
 #define TARGET_UID_ADDR         0x1FFFF7E8uL
 
-/* ---- 应答发送: EP1 IN, 忙则等待上一包被主机取走 ---- */
+/* ---- 应答发送: EP1 IN(原生) 或 EP3 IN(复合 WinUSB), 忙则等待 ---- */
+uint8_t g_vendor_resp_ep = 1;
+
 static void send_response(uint8_t len)
 {
     uint32_t guard = 2000000uL;
-    while ((USBHSD->UEP1_TX_CTRL & USBHS_EP_T_RES_MASK) == USBHS_EP_T_RES_ACK) {
+    volatile uint8_t *tx_ctrl;
+    volatile uint16_t *tx_len;
+    UINT8 *buf;
+
+    if (g_vendor_resp_ep == 3u) {
+        tx_ctrl = &USBHSD->UEP3_TX_CTRL; tx_len = &USBHSD->UEP3_TX_LEN; buf = &Ep3Buffer[64];
+    } else {
+        tx_ctrl = &USBHSD->UEP1_TX_CTRL; tx_len = &USBHSD->UEP1_TX_LEN; buf = &Ep1Buffer[64];
+    }
+    while ((*tx_ctrl & USBHS_EP_T_RES_MASK) == USBHS_EP_T_RES_ACK) {
         if (--guard == 0uL) return;          /* 主机不取, 放弃本包 */
     }
-    memcpy(&Ep1Buffer[64], cmd_buf, len);
-    USBHSD->UEP1_TX_LEN = len;
-    USBHSD->UEP1_TX_CTRL = (USBHSD->UEP1_TX_CTRL & ~USBHS_EP_T_RES_MASK)
-                            | USBHS_EP_T_RES_ACK;
+    memcpy(buf, cmd_buf, len);
+    *tx_len = len;
+    *tx_ctrl = (*tx_ctrl & ~USBHS_EP_T_RES_MASK) | USBHS_EP_T_RES_ACK;
 }
 
 /* 默认应答: 4 字节 82 81 01 FF (官方 0x12D76: reply[1]=请求首字节) */

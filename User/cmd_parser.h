@@ -32,4 +32,9 @@ typedef struct {
 
 extern cmd_session_t g_sess;
 
+/* vendor 应答端点选择: 1=EP1 IN (原生配置 cfg2, 官方 DLL 路径)
+ *                     3=EP3 IN (复合配置 cfg1, WinUSB IF0 路径)
+ * 由 main 按请求到达的端点设置 */
+extern uint8_t g_vendor_resp_ep;
+
 #endif
