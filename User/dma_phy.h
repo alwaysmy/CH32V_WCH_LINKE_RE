@@ -1,11 +1,10 @@
 /**
  * @file    dma_phy.h
- * @brief   Single-wire DMA-driven physical layer (PA7 = TIM3_CH2)
+ * @brief   单线 (1-wire) 物理层 — PA7 + TIM3_CH2 PWM + DMA1_CH3 槽帧
  *
- * TX: DMA1_Ch3 writes slot-frame table to TIM3_ARR, TIM3_CH2 PWM drives PA7
- * RX: Software bit-bang in open-drain mode (no DMA for receive)
- *
- * Reversed from sub_334E (TX setup) and sub_341A (DMA engine + RX loop).
+ * 依据: kimi_workspace\fw_wire_1w\单线协议规格书.md (07-25 勘误后版)。
+ * 官方为 PA9+TIM1_CH2+DMA1_CH5; 自研板单线复用 PA7 (TIM3_CH2 默认映射),
+ * 槽宽经 PSC 归一到与官方相同的 1.125us 拍。
  */
 
 #ifndef __DMA_PHY_H__
@@ -13,25 +12,9 @@
 
 #include "config.h"
 
-/**
- * @brief  Initialize single-wire mode: configure PA7 as AF, set up DMA+TIM3
- */
-void sdio_init(void);
+int     sdio_init(void);                 /* GPIO+TIM3(PWM)+TIM4(RX tick)+DMA1 时钟与配置 */
+int     sdio_xfer_write(uint8_t addr, uint32_t data);        /* 写帧 45 槽, 无线上应答 */
+int     sdio_xfer_read(uint8_t addr, uint32_t *data);        /* 读帧 12 槽 + 开漏读 32bit */
+int     sdio_activate(void);             /* 魔数 0x5AA50400→0x7E/0x7D + 读回校验, 60 次 */
 
-/**
- * @brief  Transmit a 32-bit payload via single-wire DMA
- *         Then switch to open-drain and read 32-bit response
- * @param  cmd       command byte (expanded into bit pattern)
- * @param  payload   32-bit data to transmit
- * @param  resp      [out] 32-bit response from target (may be NULL)
- * @return WIRE_OK on success, negative error code on failure
- */
-int sdio_xfer(uint8_t cmd, uint32_t payload, uint32_t *resp);
-
-/**
- * @brief  Send magic word sequence via single-wire (sub_3A78 equivalent)
- * @return WIRE_OK on success
- */
-int sdio_activate(void);
-
-#endif /* __DMA_PHY_H__ */
+#endif

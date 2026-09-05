@@ -1,121 +1,127 @@
 /**
  * @file    dma_phy.c
- * @brief   Single-wire DMA-driven physical layer for PA7 (TIM3_CH2)
+ * @brief   单线物理层 — TX: TIM3_CH2 PWM + DMA1_CH3 逐槽改写 ATRLR
+ *                    RX: GPIO 开漏读槽 bit-bang + TIM4 拍计时/超时
  *
- * TX: DMA1_Ch3 writes slot-frame table to TIM3->ATRLR, TIM3_CH2 PWM -> PA7
- * RX: Software bit-bang in open-drain mode (no DMA for receive)
+ * 槽字母表 (官方 flash 0x1CA84 表, 1 拍 = 1.125us):
+ *   1 位 = ARR4 (5.6us)   0 位 = ARR9 (11.25us)
+ *   同步 = ARR2   读头 = ARR48 (~55us)   间隙 = ARR0
+ * 帧型:
+ *   写 45 槽 (DMA 0x2D): [2][2] + addr7(MSB) + [9] + data32 + [9][9][2]
+ *   读 12 槽 (DMA 0x0C): [48][0] + addr7 + [4][9][9], 目标随后驱 32bit
+ * 地址段 7 位无 RW、无校验位、无线上 ACK (与两线截然不同)。
  *
- * Reversed from sub_334E (TX setup) and sub_341A (DMA engine + RX loop).
+ * 盲区 (规格书 §7): PWM 高低段极性未定 → CCR2 取中点占空; 读头识别容差未定。
  */
 
 #include "dma_phy.h"
+#include <string.h>
+#include "ch32v30x_usbhs_device.h"
 #include "wire_phy.h"
 
-/* SDK peripheral pointers */
-#define TIM3x               ((TIM_TypeDef *)TIM3_BASE)
-#define TIM8x               ((TIM_TypeDef *)TIM8_BASE)
-#define DMA_CH3             ((DMA_Channel_TypeDef *)DMA1_Channel3_BASE)
+/* PA7 模式: AF 推挽 0b1011 (TX), GPIO 开漏 0b0111 (RX: ODR 控制驱低/释放) */
+#define PA7_AF_PP       0xBuL
+#define PA7_OD_GPIO     0x7uL
 
-/* Slot frame table */
-#define SLOT_BUF_SIZE       60
-static uint16_t slot_table[SLOT_BUF_SIZE] __attribute__((aligned(4)));
+#define SLOT_MAX        48u
+static uint16_t slot_table[SLOT_MAX];
 
-/* Bit timing (from sub_341A: PSC=17, ARR=4 or 9) */
-#define SDIO_PSC            17
-#define ARR_BIT1            4
-#define ARR_BIT0            9
+#define RX_TIMEOUT_TICKS 17800uL    /* ~20ms (官方 TIM3 22.5ms 超时量级) */
 
-/* GPIO direct access for PA7 bit control */
-#define GPIOA_BSHR_REG      (*(volatile uint32_t *)0x40010810)
-#define GPIOA_BCR_REG       (*(volatile uint32_t *)0x40010814)
-#define GPIOA_INDR_REG      (*(volatile uint32_t *)0x40010808)
+/* ---- PA7 模式切换 (CFGLR bits[31:28]) ---- */
 
-/* USB interrupt enable register */
-#define USB_INT_EN_REG      (*(volatile uint8_t *)0x40023402)
-
-/* ================================================================
- * PA7 mode control via CFGHR bits[31:28]
- * ================================================================ */
-
-static void pa7_mode(uint8_t cfg)
+static void pa7_mode(uint32_t cfg)
 {
-    /* PA7 is pin 7: uses GPIOA_CFGLR bits [31:28] (NOT CFGHR!) */
-    GPIOA->CFGLR = (GPIOA->CFGLR & ~(0xFuL << 28)) | ((uint32_t)(cfg & 0xF) << 28);
+    GPIOA_CFGLR_REG = (GPIOA_CFGLR_REG & ~SWDIO_CFGLR_MASK) | (cfg << SWDIO_CFGLR_SHIFT);
 }
 
-/* ================================================================
- * Init
- * ================================================================ */
+/* ---- 定时器/DMA 初始化 ---- */
 
-void sdio_init(void)
+int sdio_init(void)
 {
-    RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM3, ENABLE);
-    RCC_APB2PeriphClockCmd(RCC_APB2Periph_TIM8, ENABLE);
+    TIM_TimeBaseInitTypeDef tim;
+    GPIO_InitTypeDef g;
+
+    RCC_APB1PeriphClockCmd(SDIO_PWM_RCC | SDIO_RX_RCC, ENABLE);
     RCC_AHBPeriphClockCmd(RCC_AHBPeriph_DMA1, ENABLE);
 
-    /* TIM8: configure for RX bit timing (PSC=17 matching original) */
-    TIM8x->PSC   = SDIO_PSC;
-    TIM8x->ATRLR = 0xFFFF;      /* free-running */
-    TIM8x->CNT   = 0;
-    TIM8x->CTLR1 |= 0x01;       /* CEN: enable counter */
+    /* PA7 → AF 推挽 (TIM3_CH2 默认映射) */
+    g.GPIO_Pin = SWDIO_PIN; g.GPIO_Mode = GPIO_Mode_AF_PP; g.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(GPIOA, &g);
+    pa7_mode(PA7_AF_PP);
 
-    /* TIM3: PSC=17, free-running for DMA-triggered PWM */
-    TIM3x->PSC   = SDIO_PSC;
-    TIM3x->ATRLR = ARR_BIT1;
-    TIM3x->CNT   = 0;
+    /* TIM3: PWM 时基, 1 拍 = 1.125us */
+    tim.TIM_Prescaler     = (uint16_t)SDIO_SLOT_PSC;
+    tim.TIM_Period        = SDIO_ARR_BIT1;
+    tim.TIM_CounterMode   = TIM_CounterMode_Up;
+    tim.TIM_ClockDivision = TIM_CKD_DIV1;
+    TIM_TimeBaseInit(SDIO_PWM_TIM, &tim);
 
-    /* CH2: PWM mode 1 with preload */
-    TIM3x->CHCTLR1 = (0x6 << 12) | (0x1 << 11);   /* OC2M=110, OC2PE=1 */
-    TIM3x->CCER   |= (0x1 << 4);                   /* CC2E: enable CH2 output */
+    /* CH2: PWM mode 1 + 预装载 (OC2M=110, OC2PE); 极性盲区→中点占空 */
+    SDIO_PWM_TIM->CHCTLR1 = (0x6uL << 12) | (0x1uL << 11);
+    SDIO_PWM_TIM->CH2CVR  = (SDIO_ARR_BIT1 + 1uL) / 2uL;
+    SDIO_PWM_TIM->CCER   |= (0x1uL << 4);            /* CC2E */
+    SDIO_PWM_TIM->DMAINTENR |= (0x1uL << 8);         /* UDE: update 触发 DMA */
+    SDIO_PWM_TIM->CNT = 0;
+    SDIO_PWM_TIM->CTLR1 &= ~TIM_CEN;           /* 先不发 */
 
-    /* Update DMA request enable */
-    TIM3x->DMAINTENR |= (0x1 << 8);                /* UDE */
+    /* TIM4: RX 读槽拍计时, 自由计数 */
+    tim.TIM_Prescaler = (uint16_t)SDIO_SLOT_PSC;
+    tim.TIM_Period    = 0xFFFF;
+    TIM_TimeBaseInit(SDIO_RX_TIM, &tim);
+    TIM_Cmd(SDIO_RX_TIM, ENABLE);
+
+    return 0;
 }
 
-/* ================================================================
- * TX: Build slot frame + DMA send
- * ================================================================ */
+/* ---- TX: 组槽帧 + DMA 发送 ---- */
 
-static int build_slot_frame(uint8_t cmd, uint32_t payload)
+static int build_write_frame(uint8_t addr, uint32_t data)
 {
     int idx = 0, i;
 
-    /* Address byte: {(cmd[6:0]<<1)|parity} MSB first = 8 entries */
-    uint8_t d = cmd & 0x7F;
-    d ^= d >> 4; d ^= d >> 2; d ^= d >> 1;
-    uint8_t addr = ((cmd & 0x7F) << 1) | (d & 1);
-
-    for (i = 7; i >= 0; i--)
-        slot_table[idx++] = ((addr >> i) & 1) ? ARR_BIT1 : ARR_BIT0;
-
-    /* Payload: 32 bits MSB first */
+    slot_table[idx++] = SDIO_ARR_SYNC;
+    slot_table[idx++] = SDIO_ARR_SYNC;
+    for (i = 6; i >= 0; i--)                         /* 7 位地址, MSB 先, 无 RW */
+        slot_table[idx++] = ((addr >> i) & 1u) ? SDIO_ARR_BIT1 : SDIO_ARR_BIT0;
+    slot_table[idx++] = SDIO_ARR_GAP;                /* [9] 分隔 */
     for (i = 31; i >= 0; i--)
-        slot_table[idx++] = ((payload >> i) & 1) ? ARR_BIT1 : ARR_BIT0;
+        slot_table[idx++] = ((data >> i) & 1u) ? SDIO_ARR_BIT1 : SDIO_ARR_BIT0;
+    slot_table[idx++] = SDIO_ARR_GAP;
+    slot_table[idx++] = SDIO_ARR_GAP;
+    slot_table[idx++] = SDIO_ARR_SYNC;               /* [9][9][2] 收尾 */
+    return idx;                                      /* 45 */
+}
 
-    /* Payload parity */
-    {
-        uint32_t p = payload;
-        p ^= p >> 16; p ^= p >> 8; p ^= p >> 4; p ^= p >> 2; p ^= p >> 1;
-        slot_table[idx++] = (p & 1) ? ARR_BIT1 : ARR_BIT0;
-    }
+static int build_read_frame(uint8_t addr)
+{
+    int idx = 0, i;
 
-    return idx;
+    slot_table[idx++] = SDIO_ARR_READ_HEAD;          /* [48] 读头 ~55us */
+    slot_table[idx++] = SDIO_ARR_GAP;                /* [0] */
+    for (i = 6; i >= 0; i--)
+        slot_table[idx++] = ((addr >> i) & 1u) ? SDIO_ARR_BIT1 : SDIO_ARR_BIT0;
+    slot_table[idx++] = SDIO_ARR_BIT1;               /* [4] */
+    slot_table[idx++] = SDIO_ARR_GAP;                /* [9] */
+    slot_table[idx++] = SDIO_ARR_GAP;                /* [9] */
+    return idx;                                      /* 12 */
 }
 
 static void sdio_dma_send(int count)
 {
-    DMA_InitTypeDef dma = {0};
+    DMA_InitTypeDef dma;
+    uint32_t guard = 4000000uL;
 
-    USB_INT_EN_REG = 0;                 /* disable USB IRQ */
+    /* 官方 sub_341A: DMA 期间屏蔽 USB 中断 */
+    USBHSD->INT_EN = 0;
 
-    TIM3x->CNT = 0;
+    SDIO_PWM_TIM->CNT = 0;
 
-    /* Configure DMA1 Channel 3: memory -> TIM3 ATRLR */
-    DMA_DeInit(DMA1_Channel3);
-    dma.DMA_PeripheralBaseAddr = (uint32_t)&TIM3x->ATRLR;
+    DMA_DeInit(SDIO_PWM_DMA_CH);
+    dma.DMA_PeripheralBaseAddr = (uint32_t)&SDIO_PWM_TIM->ATRLR;
     dma.DMA_MemoryBaseAddr     = (uint32_t)slot_table;
     dma.DMA_DIR                = DMA_DIR_PeripheralDST;
-    dma.DMA_BufferSize         = count;
+    dma.DMA_BufferSize         = (uint32_t)count;
     dma.DMA_PeripheralInc      = DMA_PeripheralInc_Disable;
     dma.DMA_MemoryInc          = DMA_MemoryInc_Enable;
     dma.DMA_PeripheralDataSize = DMA_PeripheralDataSize_HalfWord;
@@ -123,101 +129,117 @@ static void sdio_dma_send(int count)
     dma.DMA_Mode               = DMA_Mode_Normal;
     dma.DMA_Priority           = DMA_Priority_VeryHigh;
     dma.DMA_M2M                = DMA_M2M_Disable;
-    DMA_Init(DMA1_Channel3, &dma);
-    DMA_Cmd(DMA1_Channel3, ENABLE);
+    DMA_Init(SDIO_PWM_DMA_CH, &dma);
+    DMA_Cmd(SDIO_PWM_DMA_CH, ENABLE);
 
-    TIM3x->CTLR1 |= 0x01;               /* CEN: start timer */
+    SDIO_PWM_TIM->CTLR1 |= TIM_CEN;            /* 起振, update 流驱动 DMA */
 
-    while (DMA_GetFlagStatus(DMA1_FLAG_TC3) == RESET)
-        ;                                /* wait for DMA completion */
-    DMA_ClearFlag(DMA1_FLAG_TC3);
+    while (DMA_GetFlagStatus(SDIO_PWM_DMA_FLAG) == RESET) {
+        if (--guard == 0uL) break;
+    }
+    DMA_ClearFlag(SDIO_PWM_DMA_FLAG);
 
-    TIM3x->CTLR1 &= ~0x01;              /* stop timer */
-    DMA_Cmd(DMA1_Channel3, DISABLE);
+    /* 等最后一段槽发完 (当前 ARR 周期) */
+    Delay_Us(60);
+    SDIO_PWM_TIM->CTLR1 &= ~TIM_CEN;
+    DMA_Cmd(SDIO_PWM_DMA_CH, DISABLE);
 
-    USB_INT_EN_REG = 0x27;              /* re-enable USB IRQ */
+    USBHSD->INT_EN = 0x27;                           /* 官方恢复值 */
 }
 
-/* ================================================================
- * RX: Software open-drain bit-bang (from sub_341A post-DMA)
- * ================================================================ */
+/* ---- RX: 1-Wire 式读槽 ×32 (官方 sub_341A post-DMA 逐拍复刻) ---- */
 
 static uint32_t sdio_read_response(void)
 {
     uint32_t result = 0;
-    int i, timeout;
+    int i;
 
-    pa7_mode(0x7);                      /* AF open-drain */
-
-    /* Enable pull-up assist (PA6 HIGH through 1K to PA7)
-     * This provides the bus-high level when we release the open-drain pin.
-     * Without this, the line would float and target couldn't signal. */
-    GPIOA->CFGLR = (GPIOA->CFGLR & ~(0xFuL << 24)) | (0x3uL << 24);
-    *(volatile uint32_t *)0x40010810 = (1u << 6);  /* PA6 = HIGH */
+    pa7_mode(PA7_OD_GPIO);                           /* GPIO 开漏 */
+    GPIOA->BSHR = SWDIO_BSHR_SET;                    /* ODR=1: 释放态 */
+    GPIOA_CFGLR_REG = (GPIOA_CFGLR_REG & ~PULLUP_CFGLR_MASK) | PULLUP_OUT_PP;
+    GPIOA->BSHR = PULLUP_BSHR_SET;                   /* PA6 高: 经 1K 补强上拉 */
 
     for (i = 31; i >= 0; i--) {
-        /* Start pulse: pull low ~2 ticks */
-        GPIOA_BCR_REG = SWDIO_BSHR_SET;
-        TIM8x->CNT = 0;
-        while (TIM8x->CNT <= 1);
+        uint32_t guard;
+        int bit;
 
-        /* Release bus (open-drain high-Z) */
-        GPIOA_BSHR_REG = SWDIO_BSHR_SET;
-        TIM8x->CNT = 0;
-        while (TIM8x->CNT == 0);
+        GPIOA->BCR = SWDIO_BSHR_SET;                 /* 起始: 驱低 ~2 拍 */
+        SDIO_RX_TIM->CNT = 0;
+        while (SDIO_RX_TIM->CNT <= 1uL) { }
 
-        /* Sample PA7 */
-        result <<= 1;
-        if (!(GPIOA_INDR_REG & SWDIO_BSHR_SET)) {
-            /* Target pulled low = bit 0; wait for release */
-            timeout = 100;
-            while (!(GPIOA_INDR_REG & SWDIO_BSHR_SET) && --timeout > 0)
-                ;
+        GPIOA->BSHR = SWDIO_BSHR_SET;                /* 释放总线 */
+        SDIO_RX_TIM->CNT = 0;
+        while (SDIO_RX_TIM->CNT == 0uL) { }          /* ≥1 拍后采样 */
+
+        bit = (int)((GPIOA_INDR_REG >> SWDIO_BIT) & 1uL);
+        result = (result << 1) | (uint32_t)bit;
+        if (bit == 0) {                              /* 目标拉低: 等其释放+超时 */
+            guard = RX_TIMEOUT_TICKS;
+            while (!(GPIOA_INDR_REG & SWDIO_BSHR_SET)) {
+                if (--guard == 0uL) break;
+            }
         }
-        /* else: line HIGH = bit 1 (already shifted in as 0→1 via <<=) */
-
-        /* Frame gap */
-        TIM8x->CNT = 0;
-        while (TIM8x->CNT <= 1);
+        SDIO_RX_TIM->CNT = 0;                        /* 帧间隔 ~2 拍 */
+        while (SDIO_RX_TIM->CNT <= 1uL) { }
     }
 
-    pa7_mode(0xB);                      /* restore AF push-pull */
-
-    /* Disable pull-up assist (PA6 back to floating input) */
-    GPIOA->CFGLR = (GPIOA->CFGLR & ~(0xFuL << 24)) | (0x4uL << 24);
+    /* 换向稳定: 35 拍, 恢复 AF 推挽 */
+    SDIO_RX_TIM->CNT = 0;
+    while (SDIO_RX_TIM->CNT < 35uL) { }
+    pa7_mode(PA7_AF_PP);
+    GPIOA_CFGLR_REG = (GPIOA_CFGLR_REG & ~PULLUP_CFGLR_MASK) | PULLUP_IN_FLOAT;
 
     return result;
 }
 
-/* ================================================================
- * Public API
- * ================================================================ */
+/* ---- 对外 ---- */
 
-int sdio_xfer(uint8_t cmd, uint32_t payload, uint32_t *resp)
+int sdio_xfer_write(uint8_t addr, uint32_t data)
 {
-    int count = build_slot_frame(cmd, payload);
-
-    pa7_mode(0xB);                      /* ensure AF push-pull for TX */
-    sdio_dma_send(count);
-
-    if (resp) {
-        *resp = sdio_read_response();
-    } else {
-        sdio_read_response();           /* clock out response, discard */
-    }
-
-    return WIRE_OK;
+    int n = build_write_frame(addr, data);
+    pa7_mode(PA7_AF_PP);
+    sdio_dma_send(n);
+    return 0;                                        /* 无线上 ACK */
 }
+
+int sdio_xfer_read(uint8_t addr, uint32_t *data)
+{
+    int n = build_read_frame(addr);
+    pa7_mode(PA7_AF_PP);
+    sdio_dma_send(n);
+    if (data) *data = sdio_read_response();
+    return 0;
+}
+
+/* 单线激活 (官方 0x8014D7A): 魔数 0x5AA50400→0x7E/0x7D (注意与两线的 ...0401 不同),
+ * 读 0x7D 校验高 16 位==0x5AA5, 失败重试 60 次 (backoff 0..29500 步长 500) */
+
+#define SDIO_MAGIC1_ADDR  0x7Eu
+#define SDIO_MAGIC1_VAL   0x5AA50400uL
+#define SDIO_MAGIC2_ADDR  0x7Du
+#define SDIO_MAGIC2_VAL   0x5AA50400uL
+#define SDIO_BACKOFF_MS_MAX 29500u
+#define SDIO_BACKOFF_STEP 500u
 
 int sdio_activate(void)
 {
-    uint32_t resp;
+    int attempt;
+    uint16_t backoff_ms = 0;
+    uint32_t v;
 
     sdio_init();
+    GPIOA_CFGLR_REG = (GPIOA_CFGLR_REG & ~PULLUP_CFGLR_MASK) | PULLUP_OUT_PP;
+    GPIOA->BSHR = PULLUP_BSHR_SET;                   /* 激活期 PA6 推挽高 (对应官方 PC6 两阶段) */
 
-    /* Magic words from sub_3A78 @ 0x3A92 */
-    sdio_xfer(0x7E, 0x5AA50401, &resp);
-    sdio_xfer(0x7D, 0x5AA80403, &resp);
-
-    return WIRE_OK;
+    for (attempt = 0; attempt < (int)LINK_ATTACH_RETRIES; attempt++) {
+        (void)sdio_xfer_write(SDIO_MAGIC1_ADDR, SDIO_MAGIC1_VAL);
+        (void)sdio_xfer_write(SDIO_MAGIC2_ADDR, SDIO_MAGIC2_VAL);
+        (void)sdio_xfer_read(SDIO_MAGIC2_ADDR, &v);
+        if ((v & 0xFFFF0000uL) == LINK_READBACK_MAGIC) {
+            return 0;
+        }
+        Delay_Ms(backoff_ms);
+        if (backoff_ms < SDIO_BACKOFF_MS_MAX) backoff_ms += SDIO_BACKOFF_STEP;
+    }
+    return -1;
 }

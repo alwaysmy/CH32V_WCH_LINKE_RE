@@ -1,242 +1,372 @@
-﻿/**
+/**
  * @file    wire_phy.c
- * @brief   WCH two-wire bit-bang — PA7(data) + PA5(clock)
+ * @brief   WCH two-wire bit-bang host engine — PA7(data) + PA5(clock) + PA6(pullup)
  *
- * Transaction format (ALL verified from sub_5A60 disassembly):
- *
- *   TX address: {cmd[6:0], 0} = (cmd << 1), 8 bits MSB first.
- *
- *   Turnaround: 3 clock cycles, sample immediately after last CLK_HIGH.
- *
- *   RX data: 32 bits MSB first + 1 bit. No parity verification.
- *
- *   TX data: 32 bits MSB first + parity bit.
- *
- *   No START/STOP conditions. No ACK checking. No retry mechanism.
+ * 移植自 kimi_workspace\fw_wire\下位机_bitbang_伪代码.c 与树 A User\wire.c,
+ * 拍序逐段对照 WCH-LinkE-APP-IAP_v2.bin 反汇编 (2026-09-06 裁决, 见
+ * handover_review_20260906):
+ *   - 地址段 {addr[6:0],RW}: 读 0x5B14 仅 slli(RW=0), 写 0x620C-0x620E slli+ori(RW=1)
+ *   - 地址偶校验循环 0x5B1A-0x5B32, 结果随地址段发送
+ *   - START: 写 0x5BDE / 读 0x622A, STOP 0x6156
+ *   - TURN1 写路径 0x5CEE-0x5ED4: 释放→时钟1→ODR0→时钟2高**立即采样**→时钟2低
+ *     →时钟3(边沿先行)→ODR0+推挽驱0→时钟4→释放→时钟5→夺回
+ *   - TURN2 同构, 时钟3 处驱 1 (规格书 §4)
+ *   - 读路径 TURN1 无前置 ODR 下拉 (上拉偏置下采样); TURN2 为 2 拍变体 (树 A 已核)
+ *   - NACK 校验器 0xC39E: 上层原帧重发 0xC8 次 (dmi_frame)
+ * 时序: TIM2 自由计数, 1 tick = 1.125us; 半位档 8/4/1/nop 拍 (规格书 §5)。
  */
 
 #include "wire_phy.h"
 
-#define GPIOA_BSHR  (*(volatile uint32_t *)0x40010810)
-#define GPIOA_BCR   (*(volatile uint32_t *)0x40010814)
-#define GPIOA_INDR  (*(volatile uint32_t *)0x40010808)
+/* 采样相位调试旋钮: 默认 0 = 升沿即采样 (官方行为; 0x5D6A 采样紧贴升沿) */
+uint8_t g_wire_sample_phase = 0;
 
-/* CFGLR bit offset for SWDIO pin (PA7 = bits 28-31) */
-#define SWDIO_CFGLR_SHIFT   (SWDIO_BIT * 4)
-#define SWDIO_CFGLR_MASK    (0xFu << SWDIO_CFGLR_SHIFT)
-#define SWDIO_INPUT_MODE    (0x4u << SWDIO_CFGLR_SHIFT)
-#define SWDIO_OUTPUT_MODE   (0x3u << SWDIO_CFGLR_SHIFT)
+static uint8_t g_speed_gear = WIRE_SPD_GEAR1;
 
 /* ================================================================
- * Direction control
+ * GPIO primitives (CFGLR — 引脚 5/6/7 都在低半字节区)
  * ================================================================ */
 
-static inline void swdio_to_input(void)
+static inline void sdio_output(void)
 {
-    GPIOA->CFGLR = (GPIOA->CFGLR & ~SWDIO_CFGLR_MASK) | SWDIO_INPUT_MODE;
+    GPIOA_CFGLR_REG = (GPIOA_CFGLR_REG & ~SWDIO_CFGLR_MASK) | SWDIO_OUT_PP;
 }
 
-static inline void swdio_to_output(void)
+static inline void sdio_input(void)
 {
-    GPIOA->CFGLR = (GPIOA->CFGLR & ~SWDIO_CFGLR_MASK) | SWDIO_OUTPUT_MODE;
+    GPIOA_CFGLR_REG = (GPIOA_CFGLR_REG & ~SWDIO_CFGLR_MASK) | SWDIO_IN_PUPD;
 }
 
-static inline void swdio_drive(int bit)
+static inline void sclk_output(void)
 {
-    if (bit)
-        GPIOA_BSHR = SWDIO_BSHR_SET;
-    else
-        GPIOA_BCR  = SWDIO_BSHR_SET;
+    GPIOA_CFGLR_REG = (GPIOA_CFGLR_REG & ~SWCLK_CFGLR_MASK) | SWCLK_OUT_PP;
 }
 
-static inline void swclk_high(void) { GPIOA_BSHR = SWCLK_BSHR_SET; }
-static inline void swclk_low(void)  { GPIOA_BCR  = SWCLK_BSHR_SET; }
-
-/* Pull-up assist (PA6): enable = output HIGH, disable = floating input */
-static inline void pullup_enable(void)
+static inline void sclk_release(void)   /* 空闲: 浮空输入 */
 {
-    /* PA6: CFGLR bits 24-27, set to PP output */
-    GPIOA->CFGLR = (GPIOA->CFGLR & ~(0xFuL << 24)) | (0x3uL << 24);
-    GPIOA_BSHR = PULLUP_BSHR_SET;    /* PA6 HIGH */
+    GPIOA_CFGLR_REG &= ~SWCLK_CFGLR_MASK;
 }
 
-static inline void pullup_disable(void)
+static inline void sdio_high(void) { GPIOA_BSHR_REG = SWDIO_BSHR_SET; }
+static inline void sdio_low(void)  { GPIOA_BCR_REG  = SWDIO_BSHR_SET; }
+static inline void sclk_high(void) { GPIOA_BSHR_REG = SWCLK_BSHR_SET; }
+static inline void sclk_low(void)  { GPIOA_BCR_REG  = SWCLK_BSHR_SET; }
+static inline int  sdio_read(void) { return (int)((GPIOA_INDR_REG >> SWDIO_BIT) & 1uL); }
+
+/* 外部 1K 上拉辅助 (PA6): 输入段驱高补强, 输出段必须断开 */
+static inline void pullup_on(void)
 {
-    /* PA6: floating input */
-    GPIOA->CFGLR = (GPIOA->CFGLR & ~(0xFuL << 24)) | (0x4uL << 24);
+    GPIOA_CFGLR_REG = (GPIOA_CFGLR_REG & ~PULLUP_CFGLR_MASK) | PULLUP_OUT_PP;
+    GPIOA_BSHR_REG  = PULLUP_BSHR_SET;
+}
+
+static inline void pullup_off(void)
+{
+    GPIOA_CFGLR_REG = (GPIOA_CFGLR_REG & ~PULLUP_CFGLR_MASK) | PULLUP_IN_FLOAT;
 }
 
 /* ================================================================
- * Primitives
+ * Timing
  * ================================================================ */
 
-void wire_delay(int ticks)
+void wire_delay_ticks(uint32_t ticks)
 {
     uint16_t start = TIM2->CNT;
-    while ((uint16_t)(TIM2->CNT - start) < (uint16_t)ticks);
+    while ((uint16_t)(TIM2->CNT - start) < (uint16_t)ticks) {
+        /* 自由计数, 16bit 环回安全 */
+    }
 }
 
-void wire_write_bit(int bit)
+static void half_bit(void)
 {
-    /* Phase 0: set data */
-    swdio_drive(bit);
-    wire_delay(SWD_BIT_DELAY_TICKS);
-    /* Phase 1: clock high (target samples here) */
-    swclk_high();
-    wire_delay(SWD_BIT_DELAY_TICKS);
-    /* Phase 2: clear data */
-    GPIOA_BCR = SWDIO_BSHR_SET;
-    wire_delay(SWD_BIT_DELAY_TICKS);
-    /* Phase 3: clock low */
-    swclk_low();
-    wire_delay(SWD_BIT_DELAY_TICKS);
+    static const uint8_t ticks_tab[4] = {
+        0,                          /* gear0: nop */
+        HALF_BIT_TICKS_G1,          /* 8 拍 */
+        HALF_BIT_TICKS_G2,          /* 4 拍 */
+        HALF_BIT_TICKS_G3,          /* 1 拍 */
+    };
+    uint8_t t;
+    if (g_speed_gear == WIRE_SPD_GEAR0) {
+        __asm__ volatile ("nop\nnop\nnop\nnop");
+        return;
+    }
+    t = ticks_tab[g_speed_gear & 3u];
+    if (t) wire_delay_ticks(t);
 }
 
-/** Sample one bit on rising edge. NO delay between clk_high and read.
- *  Matching original: BSHR then immediately lw INDR (0x5D62-0x5D6A).
- *  Caller must be in INPUT mode. */
-static int sample_bit(void)
+void wire_set_speed(uint8_t gear)
 {
-    int bit;
-    swclk_high();
-    __asm__ volatile ("" ::: "memory");   /* prevent reordering */
-    bit = (GPIOA_INDR >> SWDIO_BIT) & 1;   /* sample IMMEDIATELY after high */
-    wire_delay(SWD_BIT_DELAY_TICKS);
-    swclk_low();
-    wire_delay(SWD_BIT_DELAY_TICKS);
-    return bit;
+    g_speed_gear = (gear > WIRE_SPD_GEAR3) ? WIRE_SPD_GEAR1 : gear;
 }
+
+uint8_t wire_get_speed(void) { return g_speed_gear; }
 
 /* ================================================================
- * Parity for write data — XOR-fold
- * Note: the address phase does NOT use parity (slli fills LSB=0).
- * But the write data phase DOES send a parity bit at the end.
+ * Bit level — MSB 优先
  * ================================================================ */
 
-static uint8_t wire_parity(uint32_t data)
+/* host→target: 摆数据→半位→升沿(target 采样)→半位→降沿 (规格书 §2) */
+static void send_bit(int b)
 {
-    data ^= data >> 16;
-    data ^= data >> 8;
-    data ^= data >> 4;
-    data ^= data >> 2;
-    data ^= data >> 1;
-    return data & 1;
+    if (b) sdio_high(); else sdio_low();
+    half_bit();
+    sclk_high();
+    half_bit();
+    sclk_low();
+}
+
+/* target→host: 升沿→采样→半位→降沿→半位 (官方 0x64F2 升沿后立即读) */
+static int recv_bit(void)
+{
+    int b;
+    sclk_high();
+    switch (g_wire_sample_phase) {
+    case 1: wire_delay_ticks(2); break;
+    case 2: wire_delay_ticks(4); break;
+    case 3: wire_delay_ticks(6); break;
+    default: break;                 /* 0: 升沿即采样 (官方) */
+    }
+    b = sdio_read();
+    half_bit();
+    sclk_low();
+    half_bit();
+    return b;
+}
+
+static void send_byte_msb(uint8_t v)  { int i; for (i = 0; i < 8;  i++) send_bit((v >> (7 - i))  & 1); }
+static void send_u32_msb(uint32_t v)  { int i; for (i = 0; i < 32; i++) send_bit((v >> (31 - i)) & 1); }
+
+static uint32_t recv_u32_msb(void)
+{
+    uint32_t v = 0; int i;
+    for (i = 0; i < 32; i++) { v = (v << 1) | (uint32_t)recv_bit(); }
+    return v;
+}
+
+static uint8_t even_parity_u8(uint8_t v)
+{
+    v ^= v >> 4; v ^= v >> 2; v ^= v >> 1; return (uint8_t)(v & 1u);
+}
+
+static uint8_t even_parity_u32(uint32_t v)
+{
+    v ^= v >> 16; v ^= v >> 8; v ^= v >> 4; v ^= v >> 2; v ^= v >> 1;
+    return (uint8_t)(v & 1u);
 }
 
 /* ================================================================
- * Core transaction — all details verified from sub_5A60
+ * Frame boundaries
  * ================================================================ */
 
-int wire_xfer(uint8_t cmd, uint32_t data_out, int is_read, uint32_t *data_in)
+/* START: 时钟高时数据 1→0。读写两路径引导沿不同, 原样复刻:
+ * 写(0x5BDE): PA13=1,半位, PA14=1,半位, PA13=0,半位, PA14=0,半位
+ * 读(0x622A): PA14=1&PA13=1 紧挨,半位, PA13=0,半位, PA14=0,半位 */
+static void wire_start(uint8_t op)
 {
-    int i;
+    if (op == DMI_OP_WRITE) { sdio_high(); half_bit(); }
+    else                    { sclk_high(); sdio_high(); }
+    sclk_high(); half_bit();
+    sdio_low();  half_bit();
+    sclk_low();  half_bit();
+}
 
-    /* === Phase 1: Send address phase ===
-     * Wire format: {(cmd[6:0] << 1)} — 8 bits MSB first, LSB=0.
-     * NO parity. slli s0,1 just shifts left and fills LSB with zero.
-     * The XOR parity loop at 0x5B1C is dead code (result discarded).
-     */
-    swdio_to_output();
-
-    uint8_t addr_byte = (uint8_t)(cmd << 1);   /* LSB=0 naturally */
-
-    for (i = 7; i >= 0; i--) {
-        wire_write_bit((addr_byte >> i) & 1);
-    }
-
-    /* === Phase 2: Turnaround — exactly 3 clocks ===
-     * Verified from sub_5A60 @ 0x5CE4-0x5D6A:
-     *   CFGHR direction switch (no clock toggles)
-     *   Wait 7 ticks (stabilization)
-     *   Clock 1: CLK HIGH -> wait 7
-     *   Clock 2: CLK LOW + DATA LOW -> wait 7
-     *   Clock 3: CLK HIGH -> sample INDR immediately (zero delay)
-     */
-    pullup_enable();
-    swdio_to_input();
-    wire_delay(SWD_BIT_DELAY_TICKS);
-
-    /* Clock 1: HIGH */
-    swclk_high();
-    wire_delay(SWD_BIT_DELAY_TICKS);
-    /* Clock 2: LOW + data low */
-    swclk_low();
-    GPIOA_BCR = SWDIO_BSHR_SET;
-    wire_delay(SWD_BIT_DELAY_TICKS);
-    /* Clock 3: HIGH then sample immediately (no delay!) */
-    swclk_high();
-
-    /* Sample one bit on this rising edge.
-     * Original stores to gp-0x7A7 but never reads it back.
-     * We match this behavior: store but do not branch. */
-    {
-        volatile uint32_t indr = GPIOA_INDR;
-        (void)indr;   /* sampled but unused, matching original */
-    }
-
-    swclk_low();
-    wire_delay(SWD_BIT_DELAY_TICKS);
-
-    if (is_read) {
-        /* === Read phase: 33 bits MSB first ===
-         * Continue sampling on each rising edge.
-         * No parity verification (original does not check).
-         */
-        uint32_t resp = 0;
-        for (i = 0; i < 32; i++) {
-            resp = (resp << 1) | (uint32_t)sample_bit();
-        }
-        /* One more bit (parity position) - clock it out but ignore value */
-        (void)sample_bit();
-
-        swdio_to_output();
-        pullup_disable();
-
-        if (data_in) *data_in = resp;
-    } else {
-        /* === Write phase: 32 bits + 1 parity-position bit, MSB first === */
-        swdio_to_output();
-        pullup_disable();
-        wire_delay(SWD_BIT_DELAY_TICKS);
-
-        for (i = 31; i >= 0; i--) {
-            wire_write_bit((data_out >> i) & 1);
-        }
-        /* Parity-position bit: original sends the XOR result here
-         * (computed by the dead-code loop). We compute it correctly. */
-        uint8_t p = wire_parity(data_out);
-        wire_write_bit(p);
-    }
-
-    return WIRE_OK;
+/* STOP: 时钟高时数据 0→1, 完成后两线释放进空闲态 (0x6156) */
+static void wire_stop(void)
+{
+    sdio_output(); sdio_low();  half_bit();
+    sclk_high();               half_bit();
+    sdio_high();               half_bit();
+    pullup_on();               /* 空闲上拉由 PA6 辅助承担 */
+    sdio_input();  sdio_high();
+    sclk_release();
 }
 
 /* ================================================================
- * Init and activation
+ * Turnaround (写路径) — 5 拍, 逐拍对照 0x5CEE-0x5ED4
+ * pre_bias:  0 = 时钟1 后 ODR=0 弱下拉 (写 TURN1/TURN2 官方行为)
+ * redrive:   时钟3 处 ODR+推挽驱动的值 (TURN1=0, TURN2=1)
+ * 返回时钟2 高电平立即采样的状态位: 0=ACK, 1=NACK
+ * ================================================================ */
+
+static int wire_turn5_write(int pre_bias, int redrive)
+{
+    int ack;
+
+    pullup_on();  sdio_input();  pullup_off();  sdio_input();   /* 1. 释放(ODR 不动) */
+    sclk_high(); half_bit(); sclk_low();                        /* 2. 时钟1 */
+    if (pre_bias) sdio_high(); else sdio_low();                 /* 3. ODR 弱偏置 */
+    half_bit();
+    sclk_high();                                                /* 4. 时钟2 */
+    ack = sdio_read();                                          /*    立即采样 */
+    half_bit(); sclk_low();
+    sdio_input();                                               /* 5. 重锁输入态(官方 0x5D94) */
+    half_bit();
+    sclk_high(); half_bit(); sclk_low();                        /* 6. 时钟3 (边沿先行) */
+    if (redrive) sdio_high(); else sdio_low();                  /*    ODR 偏置 */
+    sdio_output();                                              /*    推挽夺回 */
+    half_bit();
+    sclk_high(); half_bit(); sclk_low();                        /* 7. 时钟4 */
+    pullup_on();  sdio_input();  pullup_off();  sdio_input();   /*    之后释放 */
+    half_bit();
+    sclk_high(); half_bit(); sclk_low();                        /* 8. 时钟5 */
+    if (redrive) sdio_high(); else sdio_low();
+    sdio_output();                                              /*    之后夺回 */
+    half_bit();
+    return ack;
+}
+
+/* ================================================================
+ * 写事务 (官方写路径): START(写) → addr8+校验 → TURN1 → data32+校验 → TURN2 → STOP
+ * ================================================================ */
+
+static int wire_write(uint8_t addr, uint32_t data, int *ack1_out)
+{
+    int ack1, ack2;
+    uint8_t ab = (uint8_t)((addr << 1) | 1u);            /* RW=1 (0x620E ori) */
+
+    sdio_output(); sclk_output();
+    wire_start(DMI_OP_WRITE);
+    send_byte_msb(ab);
+    send_bit(even_parity_u8(ab));
+    ack1 = wire_turn5_write(0, 0);
+    send_u32_msb(data);
+    send_bit(even_parity_u32(data));
+    ack2 = wire_turn5_write(0, 1);
+    wire_stop();
+    if (ack1_out) *ack1_out = ack1;
+    return ack2;
+}
+
+/* ================================================================
+ * 读事务 (官方读路径 0x622A-0x6790):
+ * START(读) → addr8+校验 → TURN1(无前置下拉, 拍2采样, 时钟3 舞步)
+ * → 收 32bit+校验(丢弃) → TURN2(2 拍变体) → STOP
+ * ================================================================ */
+
+static int wire_read(uint8_t addr, uint32_t *data, int *ack1_out)
+{
+    int ack1, ack2;
+    uint8_t ab = (uint8_t)(addr << 1);                   /* RW=0 (0x5B14 slli) */
+
+    sdio_output(); sclk_output();
+    /* START 读变体 */
+    sclk_high(); sdio_high();
+    half_bit();
+    sdio_low();  half_bit();
+    sclk_low();  half_bit();
+
+    send_byte_msb(ab);
+    send_bit(even_parity_u8(ab));
+
+    /* TURN1: 释放(保持上拉偏置, 官方读路径无前置 ODR 下拉) */
+    pullup_on();
+    sdio_input();
+    pullup_off();
+    sdio_input(); sdio_high();
+    sclk_high(); half_bit(); sclk_low(); half_bit();     /* 时钟1 */
+    sclk_high();                                         /* 时钟2 */
+    ack1 = sdio_read();
+    half_bit(); sclk_low(); half_bit();
+    /* 官方序: 时钟3 边沿先行, 之后 ODR=0 + 推挽驱 0 */
+    sclk_high(); half_bit(); sclk_low(); half_bit();     /* 时钟3 */
+    sdio_low();
+    sdio_output();
+    sclk_high(); half_bit(); sclk_low(); half_bit();     /* 时钟4 */
+    pullup_on();
+    sdio_input();  sdio_high();                          /* 释放, 上拉偏置 */
+    sclk_high(); half_bit(); sclk_low(); half_bit();     /* 时钟5 */
+
+    /* 数据段: 目标驱动, host 上拉偏置下采样; 校验位采样即弃 (官方 0x6540) */
+    *data = recv_u32_msb();
+    (void)recv_bit();
+
+    /* TURN2 (读路径 2 拍变体, 树 A wire.c 已核): 时钟→ODR0→时钟高采样 */
+    pullup_off();
+    sdio_output(); sdio_low();
+    sclk_high(); half_bit(); sclk_low(); half_bit();
+    sdio_low();
+    sclk_high();
+    ack2 = sdio_read();
+    half_bit(); sclk_low(); half_bit();
+    pullup_off();
+
+    wire_stop();
+    if (ack1_out) *ack1_out = ack1;
+    return ack2;
+}
+
+int wire_xfer(uint8_t addr, uint8_t op, uint32_t *data)
+{
+    if (data == 0) return WIRE_ERR;
+    if (op == DMI_OP_WRITE) return wire_write(addr, *data, 0);
+    if (op == DMI_OP_READ)  return wire_read(addr, data, 0);
+    return WIRE_ERR;
+}
+
+int dmi_write(uint8_t addr, uint32_t v)
+{
+    uint32_t d = v;
+    return wire_xfer(addr & 0x7Fu, DMI_OP_WRITE, &d);
+}
+
+int dmi_read(uint8_t addr, uint32_t *v)
+{
+    return wire_xfer(addr & 0x7Fu, DMI_OP_READ, v);
+}
+
+/* ================================================================
+ * Link activation — 官方 0x8003A78 算法 (FD与QE分析报告确证):
+ * 魔术字 ×2 → 速度归档1 → 100 空时钟 → 读 0x7D 校验高16位==0x5AA5,
+ * 失败重试 60 次, 全失败返回 -1
+ * ================================================================ */
+
+void wire_idle_clocks(uint32_t n)
+{
+    uint32_t i;
+    sdio_output(); sclk_output();
+    sdio_high();   sclk_high();
+    for (i = 0; i < n; i++) {
+        sclk_low();  wire_delay_ticks(HALF_BIT_TICKS_G1);
+        sclk_high(); wire_delay_ticks(HALF_BIT_TICKS_G1);
+    }
+}
+
+int wire_attach_verify(void)
+{
+    uint32_t d, v;
+    int attempt;
+
+    for (attempt = 0; attempt < (int)LINK_ATTACH_RETRIES; attempt++) {
+        d = LINK_MAGIC1_VAL;
+        if (wire_write(LINK_MAGIC1_ADDR, d, 0) != WIRE_ACK) { Delay_Ms(1); continue; }
+        d = LINK_MAGIC2_VAL;
+        if (wire_write(LINK_MAGIC2_ADDR, d, 0) != WIRE_ACK) { Delay_Ms(1); continue; }
+
+        g_speed_gear = WIRE_SPD_GEAR1;                   /* 官方: attach 后归默认档 */
+        wire_idle_clocks(100);
+
+        v = 0;
+        if (wire_read(LINK_READBACK_ADDR, &v, 0) == WIRE_ACK &&
+            (v & 0xFFFF0000uL) == LINK_READBACK_MAGIC) {
+            return WIRE_ACK;
+        }
+        Delay_Ms(1);                                     /* 官方 backoff */
+    }
+    return WIRE_ERR;
+}
+
+/* ================================================================
+ * Init
  * ================================================================ */
 
 void wire_init(void)
 {
     wire_gpio_init();
     wire_timer_init();
-    GPIOA_BSHR = SWDIO_BSHR_SET;    /* idle: DATA HIGH */
-    GPIOA_BCR  = SWCLK_BSHR_SET;    /* idle: CLOCK LOW  */
 }
 
-int wire_activate(void)
+void wire_session_reset(void)
 {
-    int i;
-
-    /* 100 idle clocks with DATA HIGH (sub_5910).
-     * Magic words go through single-wire DMA engine (sub_334E),
-     * a completely separate code path. */
-    GPIOA_BSHR = SWDIO_BSHR_SET;
-    for (i = 0; i < 100; i++) {
-        swclk_high();
-        wire_delay(7);
-        swclk_low();
-        wire_delay(7);
-    }
-
-    return 0;
+    /* 官方 0x0D-01 调 0x3A1A: 引脚重配回空闲态, 不发任何总线活动 */
+    wire_gpio_init();
 }

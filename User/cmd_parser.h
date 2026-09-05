@@ -1,7 +1,10 @@
 /**
  * @file    cmd_parser.h
- * @brief   EP1 vendor command parser (81/82 protocol)
- *          Reversed from sub_12CAA (10348B, 14 command groups)
+ * @brief   EP1 vendor 命令解析 (81/82 协议) — 官方 McuCompilerDll 兼容
+ *
+ * 帧格式: 请求 `81 <组> <len> <子> [参数]`, 应答 `82 <组> ...`, 一问一答。
+ * 未命中命令统一回 4 字节 `82 81 01 FF` (官方 0x12D76 行为)。
+ * 行为依据: kimi_workspace\fw_cmd\命令映射表.md (逐条反汇编确证)。
  */
 
 #ifndef __CMD_PARSER_H__
@@ -9,26 +12,24 @@
 
 #include "config.h"
 
-/* Command buffer size (matches original 0x3C = 60 bytes) */
-#define CMD_BUF_SIZE    64
+void cmd_parser_process(uint8_t *req, uint8_t len);
 
-/* Response buffer */
-extern uint8_t cmd_buf[CMD_BUF_SIZE];
-extern volatile uint8_t ep1_data_ready;
+/* 会话状态 (对应官方 state 块字段, 命名对齐命令映射表) */
+typedef struct {
+    uint8_t  chip_family;        /* state[0x13] — 0x0C/0x11 写入的族号 */
+    uint32_t region_base;        /* state[0x48] — 0x01/0x03/0x0A 写入 */
+    uint32_t region_len;         /* state[0x4C] */
+    uint32_t buf_ram0;           /* state[0x54] — 0x0D-02/F8 目标 RAM 缓冲映射 */
+    uint32_t buf_ram1;           /* state[0x58] — FB */
+    uint32_t buf_ram2;           /* state[0x5C] — FA */
+    uint32_t buf_ram3;           /* state[0x60] — F9 */
+    uint8_t  clear_flash_para;   /* gp-0x7a3 — 0x0D-FC 断电擦除延时参数 */
+    uint8_t  hw_variant;         /* gp-0x7ca: 0=LinkE(变体字0x02) 非0=变体0x12 */
+    uint8_t  sdi_fwd;            /* gp-0x794 — SDI 打印转发使能 */
+    uint8_t  line_mode;          /* gp-0x79c — 0x0D-EE 02/03 (1线/2线标记) */
+    uint8_t  session_open;       /* 0x0D-01 置 0, attach 置 1 */
+} cmd_session_t;
 
-/**
- * @brief  Process a received EP1 command buffer
- *         Parses buf[0]==0x81, dispatches on buf[1] group
- *         Writes response into cmd_buf with prefix 0x82
- * @param  len  received data length
- */
-void cmd_parser_process(uint8_t *buf, uint8_t len);
+extern cmd_session_t g_sess;
 
-/* Session state variables (set by commands) */
-extern uint8_t chip_variant;        /* target chip family byte */
-extern uint8_t mode_flags;          /* bit0=single-wire, bit1=SDI */
-extern uint8_t sdi_fwd_enable;      /* SDI printf forwarding flag */
-extern uint8_t link_speed;          /* 0=fast, 1=slow, 2=medium */
-extern uint8_t session_active;      /* attach done flag */
-
-#endif /* __CMD_PARSER_H__ */
+#endif

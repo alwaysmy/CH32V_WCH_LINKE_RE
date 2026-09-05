@@ -1,15 +1,19 @@
-﻿/**
+/**
  * @file    main.c
- * @brief   WCH-Link compatible debugger firmware
- *          CH32V307VCT6, PA7=SWDIO, PA5=SWCLK
+ * @brief   WCH-Link 兼容调试器固件 — CH32V307VCT6, USBHS(HS PHY, FS 模式)
  *
- * Main loop: 4-task scheduler (matching original sub_23E0):
- *   1. EP1 command parser (vendor 81/82 protocol)
- *   2. SDI printf forwarding (data0/data1 polling)
- *   3. CDC data pump (ring buffer -> EP1 IN)
- *   4. DAP handler (TODO)
+ * 主循环 4 任务 (对应官方 sub_23E0 结构):
+ *   1. EP2 命令分发: 0x81 → EP1 vendor 协议, 否则 → CMSIS-DAP
+ *   2. SDI printf 转发轮询 (data0/data1)
+ *   3. CDC 数据泵: 环形缓冲 → EP1 IN (检查上一包已取走)
+ *   4. (Phase 2) 下载流水线
+ *
+ * 端点: EP2 OUT=命令入口 (WinUSB IF0), EP1 IN=vendor 应答 + CDC 数据,
+ *      EP3=CDC, EP4=CDC 通知。上电不自跑 attach — 由 0x0D-02/0x11 命令触发
+ *      (官方行为; 避免无目标时阻塞启动)。
  */
 
+#include <string.h>
 #include "debug.h"
 #include "ch32v30x_usbhs_device.h"
 #include "config.h"
@@ -20,93 +24,67 @@
 #include "sdi_printf.h"
 #include "dap_handler.h"
 
-/* Extern from usbhs_device.c */
-extern u8 EP2_OUT_Flag;
+extern u8 EP2_OUT_Flag;                 /* USBHS ISR 置位 (usbhs_device.c:410) */
 extern u8 EP2_Rx_Cnt;
 
 int main(void)
 {
-    uint32_t dmstatus;
-
-    /* System init */
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_2);
     SystemCoreClockUpdate();
     Delay_Init();
     USART_Printf_Init(115200);
-    printf("\r\n=== WCH-LinkE RE ===\r\n");
+    printf("\r\n=== WCH-LinkE RE (merged 2026-09-06) clk=%lu ===\r\n",
+           (unsigned long)SystemCoreClock);
 
-    /* USBHS device init */
+    /* USBHS: HS PHY + FS 模式 (官方同款, CONTROL=DMA|BUSY|FULL_SPEED) */
     USBHS_RCC_Init();
     USBHS_Device_Init(ENABLE);
     NVIC_EnableIRQ(USBHS_IRQn);
     printf("usbhs: init done\r\n");
 
-    /* Two-wire engine init + activation (idle clocks) */
     wire_init();
-    printf("wire: two-wire init\r\n");
-    wire_activate();
-
-    /* Single-wire DMA engine init + magic words */
+    board_rst_init();
     sdio_init();
-    printf("sdio: single-wire DMA init\r\n");
-    /* NOTE: sdio_activate() sends magic words via DMA. This is a different
-     * protocol from two-wire. Uncomment only when testing single-wire:
-     * sdio_activate();
-     */
+    printf("wire/sdio: init done (idle, no attach)\r\n");
 
-    /* Verify target communication via dmstatus read */
-    dmstatus = 0;
-    for (int i = 0; i < 12; i++) {
-        if (dmi_read(DMI_DMSTATUS, &dmstatus) == WIRE_OK && dmstatus != 0)
-            break;
-        Delay_Ms(5);
-    }
-    printf("dmstatus = 0x%08lX\r\n", dmstatus);
-
-    printf("=== Init complete, entering main loop ===\r\n");
-
-    /* Main loop — task scheduler matching original firmware structure */
     while (1) {
-        /* Task 1: EP1/EP2 command processing */
+        /* ---- 任务 1: EP2 命令分发 ---- */
         if (EP2_OUT_Flag) {
-            EP2_OUT_Flag = 0;
-            static uint8_t resp_buf[128];  /* static: large enough for DAP Transfer */
+            static uint8_t resp_buf[64];         /* DAP 应答, 不大于包尺寸 */
             uint8_t resp_len = 0;
 
-            if (Ep2Buffer[0] == 0x81) {
-                /* Vendor command protocol */
-                cmd_parser_process(Ep2Buffer, EP2_Rx_Cnt);
-            } else if (Ep2Buffer[0] <= 0x1D) {
-                /* CMSIS-DAP command */
+            EP2_OUT_Flag = 0;
+
+            if (Ep2Buffer[0] == 0x81u) {
+                cmd_parser_process(Ep2Buffer, EP2_Rx_Cnt);   /* 应答内部自发 */
+            } else if (Ep2Buffer[0] <= 0x1Du) {
                 dap_process(Ep2Buffer, EP2_Rx_Cnt, resp_buf, &resp_len);
-                /* Send response via EP2 IN */
-                memcpy(&Ep2Buffer[64], resp_buf, resp_len);
-                USBHSD->UEP2_TX_LEN = resp_len;
-                USBHSD->UEP2_TX_CTRL = (USBHSD->UEP2_TX_CTRL & ~USBHS_EP_T_RES_MASK)
-                                        | USBHS_EP_T_RES_ACK;
+                if (resp_len > 64u) resp_len = 64u;
+                if ((USBHSD->UEP2_TX_CTRL & USBHS_EP_T_RES_MASK) != USBHS_EP_T_RES_ACK) {
+                    memcpy(&Ep2Buffer[64], resp_buf, resp_len);
+                    USBHSD->UEP2_TX_LEN = resp_len;
+                    USBHSD->UEP2_TX_CTRL = (USBHSD->UEP2_TX_CTRL & ~USBHS_EP_T_RES_MASK)
+                                            | USBHS_EP_T_RES_ACK;
+                }
             }
         }
 
-        /* Task 2: SDI printf forwarding */
+        /* ---- 任务 2: SDI printf 转发 ---- */
         sdi_printf_poll();
 
-        /* Task 3: CDC data pump — drain ring buffer to EP3 IN */
-        if (sdi_ring_count() > 0) {
-            uint8_t byte;
-            /* Send up to 64 bytes per packet via EP1 IN (CDC data) */
+        /* ---- 任务 3: CDC 泵 (环 → EP1 IN, 非阻塞) ----
+         * 官方 CDC 输出为 EP1 IN 纯透传; 固件不查主机连接。 */
+        while (sdi_ring_count() > 0u) {
             uint8_t pkt[64];
             int cnt = 0;
-            while (cnt < 64 && sdi_ring_get(&byte) == 0) {
-                pkt[cnt++] = byte;
-            }
-            if (cnt > 0) {
-                memcpy(&Ep1Buffer[64], pkt, cnt);
-                USBHSD->UEP1_TX_LEN = cnt;
-                USBHSD->UEP1_TX_CTRL = (USBHSD->UEP1_TX_CTRL & ~USBHS_EP_T_RES_MASK)
-                                        | USBHS_EP_T_RES_ACK;
-            }
+            if ((USBHSD->UEP1_TX_CTRL & USBHS_EP_T_RES_MASK) == USBHS_EP_T_RES_ACK)
+                break;                           /* 上一包未被取走 */
+            while (cnt < 64 && sdi_ring_get(&pkt[cnt]) == 0) cnt++;
+            if (cnt == 0) break;
+            memcpy(&Ep1Buffer[64], pkt, (uint32_t)cnt);
+            USBHSD->UEP1_TX_LEN = (uint8_t)cnt;
+            USBHSD->UEP1_TX_CTRL = (USBHSD->UEP1_TX_CTRL & ~USBHS_EP_T_RES_MASK)
+                                    | USBHS_EP_T_RES_ACK;
         }
-
-        /* Task 4: DAP handler (TODO - Phase 2) */
     }
 }

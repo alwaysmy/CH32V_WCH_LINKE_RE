@@ -1,45 +1,73 @@
-﻿/**
+/**
  * @file    config.c
- * @brief   Pin and peripheral initialization
+ * @brief   Pin / tick-timer / RST pin initialization
  */
 
 #include "config.h"
 
+/* ---- 调试口 GPIO 初值: SDIO 输入上拉(ODR=1), SCLK 浮空输入, PA6 浮空 ---- */
 void wire_gpio_init(void)
 {
-    GPIO_InitTypeDef g = {0};
+    GPIO_InitTypeDef g;
 
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
 
-    g.GPIO_Pin   = SWDIO_PIN;
-    g.GPIO_Mode  = GPIO_Mode_Out_PP;
-    g.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_Init(SWDIO_PORT, &g);
+    /* 先置 ODR: PA7 高 (上拉/空闲电平), PA5 低 */
+    GPIOA->BSHR = SWDIO_BSHR_SET;
 
-    g.GPIO_Pin   = SWCLK_PIN;
-    GPIO_Init(SWCLK_PORT, &g);
+    /* PA7 输入上拉 (CFGLR 0b1000, ODR=1 → 上拉) */
+    GPIOA->CFGLR = (GPIOA->CFGLR & ~SWDIO_CFGLR_MASK) | SWDIO_IN_PUPD;
+    /* PA5 浮空输入 */
+    GPIOA->CFGLR = (GPIOA->CFGLR & ~SWCLK_CFGLR_MASK) | 0uL;
+    /* PA6 浮空输入 (TX 期间不干扰; RX/turnaround 时驱高作上拉辅助) */
+    GPIOA->CFGLR = (GPIOA->CFGLR & ~PULLUP_CFGLR_MASK) | PULLUP_IN_FLOAT;
 
-    /* PA6: Pull-up assist (connects to PA7 via 1K resistor)
-     * Start as floating input (inactive). Enabled during RX/turnaround. */
-    g.GPIO_Pin   = PULLUP_PIN;
-    g.GPIO_Mode  = GPIO_Mode_IN_FLOATING;
-    GPIO_Init(PULLUP_PORT, &g);
+    (void)g;
 }
 
-/**
- * TIM2 for bit-bang timing: APB1=48MHz, PSC=0 -> 20.8ns/tick.
- * 7 ticks per phase ≈ 146ns. Full bit ≈ 583ns (~1.7MHz).
- */
+/* ---- TIM2: 位宽 tick 定时器, 自由计数 ----
+ * 1 tick = 1.125us — 与官方 TIM8(PSC=17 @16MHz) 半位等宽,
+ * 官方半位档: 档1=8 拍 档2=4 拍 档3=1 拍 (线协议规格书 §5) */
 void wire_timer_init(void)
 {
-    TIM_TimeBaseInitTypeDef tim = {0};
+    TIM_TimeBaseInitTypeDef tim;
 
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM2, ENABLE);
 
-    tim.TIM_Prescaler         = 0;
+    tim.TIM_Prescaler         = (uint16_t)WIRE_TICK_PSC();
     tim.TIM_CounterMode       = TIM_CounterMode_Up;
     tim.TIM_Period            = 0xFFFF;
     tim.TIM_ClockDivision     = TIM_CKD_DIV1;
     TIM_TimeBaseInit(TIM2, &tim);
     TIM_Cmd(TIM2, ENABLE);
+}
+
+/* ---- RST 脚 (原版 PC8 推挽, 默认释放=高) ---- */
+void board_rst_init(void)
+{
+    GPIO_InitTypeDef g;
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOC, ENABLE);
+
+    g.GPIO_Pin   = RST_PIN;
+    g.GPIO_Mode  = GPIO_Mode_Out_PP;
+    g.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(RST_PORT, &g);
+    RST_PORT->BSHR = RST_BSHR_SET;
+}
+
+void board_rst_drive(uint8_t level)
+{
+    if (level == 0u) {
+        RST_PORT->BCR  = RST_BSHR_SET;              /* 拉低 */
+    } else if (level == 1u) {
+        RST_PORT->BSHR = RST_BSHR_SET;              /* 驱高 */
+    } else {
+        /* 浮空 (Hi-Z), 对应官方 SetRSTPin(other) */
+        GPIO_InitTypeDef g;
+        g.GPIO_Pin   = RST_PIN;
+        g.GPIO_Mode  = GPIO_Mode_IN_FLOATING;
+        g.GPIO_Speed = GPIO_Speed_50MHz;
+        GPIO_Init(RST_PORT, &g);
+    }
 }

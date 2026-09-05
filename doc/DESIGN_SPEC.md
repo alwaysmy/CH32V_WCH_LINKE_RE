@@ -2,9 +2,33 @@
 
 > 项目: CH32V_WCH_LINKE_RE
 > MCU: CH32V307VCT6
-> 最后更新: 2026-07-20
+> 最后更新: 2026-09-06（接手合并版, 本文以下"最后更新 2026-07-20"的章节为历史记录,
+> 与 2026-09-06 定稿冲突处以本块为准）
+
+## 0. 2026-09-06 接手合并定稿（权威, 覆盖下文旧章节）
+
+- **物理层**: 全部重写为官方协议逐拍复刻（依据 kimi 规格书 + 09-06 二进制裁决,
+  见 handover_review_20260906\README.md §3）。帧 = START(读写变体) | {addr[6:0],RW}+偶校验
+  | TURN1(5拍,拍2采样ACK) | 32bit+校验 | TURN2 | STOP, MSB 优先, NACK 原帧重发 201 次。
+  旧文"一次 DMI 操作 = 两次 wire_xfer"、"无 START/STOP/校验"均为废弃结论。
+- **引脚**: PA5=SCLK, PA7=SDIO(两线+单线复用), PA6=1K 上拉辅助 (SPI 兼容排针)。
+  RST 默认 PC8 宏可改 (config.h)。
+- **时序**: TIM2/TIM3/TIM4 统一 1 tick=1.125us (PSC=SystemCoreClock*9/8e6-1, 96MHz→107);
+  速度档 1/2/3 = 8/4/1 拍半位 + 0=nop; 单线槽表 ARR 4/9/2/48/0 与官方等宽。
+- **USB**: USBHS 控制器, HS PHY + FS 模式 (CONTROL=DMA|BUSY|FULL_SPEED, 官方同款), VID 1A86/PID 8012。
+- **EP1 命令**: 对齐官方 McuCompilerDll — 0x08 应答 9B `82 08 06 <echo> <BE32> <dmistat>`;
+  默认应答 4B `82 81 01 FF`; 0x0D-01 `82 0d 04 02 16 <var> 00`; attach=0x11(20B)。
+  烧录流水线 (0x01/0x02/0x03/0x06/0x0A/0x0E) 为 Phase 2 占位, ramcode 从 minichlink blob 搬运。
+- **已知未验证项 (上板必查)**: ① 目标内存访问抽象命令编码 0x02200000/0x02220000
+  (官方 0x23100000 与 spec 对不上, 对照 0x800C904 复核); ② 目标 ChipID 地址 0x1FFFF704
+  (参照值 0x30700528); ③ 单线 PWM 极性; ④ 读路径采样点 (g_wire_sample_phase 默认 0=升沿)。
+- ** bring-up 参照**: attach 读回 0x7D 高16位==0x5AA5 (60 次重试); dmstatus 官方真值 0x382
+  (demo_81x08 实测, 此前 V307 自研引擎读垃圾数据即为未达此值)。
+- **工具链**: MounRiver GCC12 (riscv-wch-elf-), cygwin make; `cmake -B build -G "Unix Makefiles" && cmake --build build`。
+  当前 15.7KB text / 2.8KB bss, 零警告。
 
 ---
+
 
 ## 1. 引脚分配
 

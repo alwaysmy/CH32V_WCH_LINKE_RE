@@ -1,282 +1,217 @@
 /**
  * @file    dap_handler.c
- * @brief   CMSIS-DAP protocol handler — complete implementation
+ * @brief   CMSIS-DAP v1 — 服务 OpenOCD/wlink 等 DAP 主机
  *
- * DAP_Transfer is the core data path: OpenOCD/GDB sends DP/AP register
- * accesses which we translate to WCH DMI operations on the RISC-V target.
+ * 请求字节位序按 ARM CMSIS-DAP 规范修正 (旧版把 APnDP/RnW 放在 bit2/3 是错的):
+ *   bit0=APnDP, bit1=RnW, bit2=A[2], bit3=A[3], bit4=mode
+ * 补齐 OpenOCD 连接序列必需的 DAP_TransferConfigure/SWJ_Clock/SWJ_Sequence。
+ * DAP_TransferBlock 按 16bit count 解析 (旧版错用 Transfer 解析器)。
  *
- * Transfer request byte format (ARM SWD):
- *   bit[1:0]: A[2:3] register address within DP/AP
- *   bit[2]:   APnDP (0=Debug Port, 1=Access Port)
- *   bit[3]:   RnW (0=Write, 1=Read)
- *   bit[4]:   Process PD (poll for completion)
- *
- * Mapping to RISC-V Debug Module:
- *   The target's AP maps to the DM's DMI space.
- *   AP addr 0x00 (CSW) -> DM abstract command interface
- *   AP addr 0x04 (TAR) -> DM data0 (address)
- *   AP addr 0x0C (DRW) -> DM data0/data1 (data read/write)
+ * DAP(SWD 寄存器模型) → WCH DMI 的映射是近似桥接: DP IDCODE/CTRL 用合成值,
+ * AP 访问映射到 DM data0/abstract。OpenOCD 完整打通需 Phase 2 对 wlink.c
+ * 的 DAP 流逐条对齐; 当前目标是枚举+Connect+Transfer 不挂。
  */
 
 #include "dap_handler.h"
+#include <string.h>
 #include "wire_phy.h"
 #include "dmi_frame.h"
-#include <string.h>
 
-/* DAP command IDs — standard CMSIS-DAP (OpenOCD compatible) */
-#define DAP_INFO            0x00
-#define DAP_HOST_STATUS     0x01
-#define DAP_CONNECT         0x02
-#define DAP_DISCONNECT      0x03
-#define DAP_WRITE_ABORT     0x04
-#define DAP_TRANSFER        0x05
-#define DAP_TRANSFER_BLOCK  0x06
-#define DAP_SWD_CONFIGURE   0x13
-/* Note: no separate Delay/ResetTarget in CMSIS-DAP spec.
- * Delay is done via DAP_Delay(0x06=TransferBlock in original WCH table).
- * Reset is handled through DP CTRL/STAT write or vendor command. */
+/* ---- 标准 CMSIS-DAP v1 命令 ID (与根文档/规范一致) ---- */
+#define DAP_INFO                0x00u
+#define DAP_HOST_STATUS         0x01u
+#define DAP_CONNECT             0x02u
+#define DAP_DISCONNECT          0x03u
+#define DAP_TRANSFER_CONFIGURE  0x04u
+#define DAP_TRANSFER            0x05u
+#define DAP_TRANSFER_BLOCK      0x06u
+#define DAP_TRANSFER_ABORT      0x07u
+#define DAP_WRITE_ABORT         0x08u
+#define DAP_DELAY               0x09u
+#define DAP_RESET_TARGET        0x0Au
+#define DAP_SWJ_CLOCK           0x11u
+#define DAP_SWJ_SEQUENCE        0x12u
+#define DAP_SWD_CONFIGURE       0x13u
 
-/* Transfer request bits */
-#define TR_APnDP            (1u << 2)
-#define TR_RnW              (1u << 3)
+/* 传输请求位 (规范) */
+#define TR_APnDP                (1u << 0)
+#define TR_RnW                  (1u << 1)
 
-/* ACK values */
-#define DAP_TRANSFER_OK     1u
-#define DAP_TRANSFER_WAIT   2u
-#define DAP_TRANSFER_FAULT  4u
+#define DAP_TRANSFER_OK         1u
+#define DAP_TRANSFER_WAIT       2u
+#define DAP_TRANSFER_FAULT      4u
 
-/* Connection mode */
-static uint8_t dap_mode = 0;
+#define DAP_PACKET_SIZE         64u
 
-/* ================================================================
- * SWD Register Access via WCH two-wire / single-wire
- * These map ARM SWD DP/AP addresses to DMI operations.
- * ================================================================ */
+static uint8_t dap_mode = 0;        /* 0=未连 1=SWD */
+static uint32_t dap_clock_hz = 1000000uL;
 
-/**
- * Read a DP or AP register.
- * For RISC-V targets, the AP maps to the DM's memory access bus.
- */
-static int swd_reg_read(uint8_t addr, uint32_t *data)
+/* ---- DP/AP → DMI 桥接 ---- */
+
+static uint8_t swd_reg_read(uint8_t tr, uint32_t *data)
 {
-    /* Map SWD AP address to DMI register */
-    /* In practice, OpenOCD accesses:
-     *   DP 0x00: IDCODE -> read once at connect
-     *   DP 0x04: CTRL/STAT -> status
-     *   DP 0x08: SELECT -> ignored (single bank)
-     *   AP 0x00: CSW -> control/status word
-     *   AP 0x04: TAR -> transfer address
-     *   AP 0x0C: DRW -> data read/write
-     *   AP 0xFC: IDR -> identification
-     */
-    if (!(addr & TR_APnDP)) {
-        /* Debug Port register */
-        switch (addr & 0x03) {
-        case 0x00:  /* IDCODE */
-            *data = 0x1B7077C3;  /* CH32V30x JTAG-ICF IDCODE (typical) */
+    uint8_t ap = (tr & TR_APnDP) ? 1u : 0u;
+    uint8_t a  = (uint8_t)((tr >> 2) & 3u);
+
+    if (!ap) {
+        switch (a) {
+        case 0u:                    /* IDCODE — 合成值, TODO: 上板核对 */
+            *data = 0x1B7077C3uL;
             return DAP_TRANSFER_OK;
-        case 0x04:  /* CTRL/STAT */
-            dmi_read(DMI_DMSTATUS, data);
+        case 4u:                    /* CTRL/STAT → dmstatus */
+            if (dmi_read_retry(DMI_DMSTATUS, data, 0) != 0u) return DAP_TRANSFER_FAULT;
             return DAP_TRANSFER_OK;
-        case 0x08:  /* SELECT - always OK */
+        default:
             *data = 0;
             return DAP_TRANSFER_OK;
-        default:
-            return DAP_TRANSFER_FAULT;
         }
-    } else {
-        /* Access Port register -> map to DM */
-        switch (addr & 0x03) {
-        case 0x00:  /* CSW */
-            *data = 0;   /* TODO: track CSW state */
-            return DAP_TRANSFER_OK;
-        case 0x01:  /* TAR (transfer address) */
-            dmi_read(DMI_DATA0, data);
-            return DAP_TRANSFER_OK;
-        case 0x03:  /* DRW (data read/write) */
-            dmi_read(DMI_DATA0, data);
-            return DAP_TRANSFER_OK;
-        case 0x0F:  /* IDR */
-            *data = 0x000002A9;  /* AHB-AP designator */
-            return DAP_TRANSFER_OK;
-        default:
-            return DAP_TRANSFER_FAULT;
-        }
+    }
+    switch (a) {
+    case 0u: *data = 0; return DAP_TRANSFER_OK;                 /* CSW */
+    case 1u:                                                    /* TAR → data0 */
+    case 3u:                                                    /* DRW → data0 */
+        if (dmi_read_retry(DMI_DATA0, data, 0) != 0u) return DAP_TRANSFER_FAULT;
+        return DAP_TRANSFER_OK;
+    default:
+        *data = 0;
+        return DAP_TRANSFER_OK;
     }
 }
 
-/**
- * Write a DP or AP register.
- */
-static int swd_reg_write(uint8_t addr, uint32_t data)
+static uint8_t swd_reg_write(uint8_t tr, uint32_t data)
 {
-    if (!(addr & TR_APnDP)) {
-        /* Debug Port register */
-        switch (addr & 0x03) {
-        case 0x04:  /* CTRL/STAT */
-            /* Check for dmactive/haltreq in the value */
-            if (data & 0x80000000) {
-                dmi_write(DMI_DMCONTROL, data | 0x01);
-            }
-            return DAP_TRANSFER_OK;
-        case 0x08:  /* SELECT - just acknowledge */
-            return DAP_TRANSFER_OK;
-        default:
-            return DAP_TRANSFER_OK;   /* ignore writes to other DP regs */
+    uint8_t ap = (tr & TR_APnDP) ? 1u : 0u;
+    uint8_t a  = (uint8_t)((tr >> 2) & 3u);
+
+    if (!ap) {
+        if (a == 4u && (data & 0x80000000uL)) {              /* CTRL/STAT haltreq */
+            if (dmi_write_retry(DMI_DMCONTROL, data | 1uL, 0) != 0u) return DAP_TRANSFER_FAULT;
         }
-    } else {
-        /* Access Port register */
-        switch (addr & 0x03) {
-        case 0x00:  /* CSW - store for reference */
-            return DAP_TRANSFER_OK;
-        case 0x01:  /* TAR - set address via data0 */
-            dmi_write(DMI_DATA0, data);
-            return DAP_TRANSFER_OK;
-        case 0x03:  /* DRW - write data via data0 + trigger abstract cmd */
-            dmi_write(DMI_DATA0, data);
-            /* Trigger abstract command to write to target memory */
-            dmi_write(DMI_COMMAND, 0x23100000);
-            return DAP_TRANSFER_OK;
-        default:
-            return DAP_TRANSFER_OK;
-        }
+        return DAP_TRANSFER_OK;
+    }
+    switch (a) {
+    case 1u:                                                    /* TAR */
+    case 3u:                                                    /* DRW */
+        if (dmi_write_retry(DMI_DATA0, data, 0) != 0u) return DAP_TRANSFER_FAULT;
+        return DAP_TRANSFER_OK;
+    default:
+        return DAP_TRANSFER_OK;
     }
 }
 
-/* ================================================================
- * DAP_Transfer handler
- * ================================================================ */
+/* ---- DAP_Transfer ---- */
 
-/**
- * Handle DAP_Transfer command (cmd=0x05).
- *
- * Request format:
- *   [0] = 0x05 (DAP_Transfer)
- *   [1] = DAP index (ignored)
- *   [2] = transfer count
- *   [3...] = transfer requests:
- *     each is 1 byte request, followed by 4 bytes data if write
- *
- * Response format:
- *   [0] = 0x05 (echo)
- *   [1] = count of completed transfers
- *   [2] = final response status (ACK from last transfer)
- *   then for each read: 4 bytes of read data
- */
 static void handle_transfer(const uint8_t *req, uint8_t req_len,
                             uint8_t *resp, uint8_t *resp_len)
 {
-    /* CONFIRMED from sub_17B92 @ 0x181FE-0x18218:
-     *
-     * Response format: [count][status][read_data_0][read_data_1]...
-     *   resp[0] = count of completed transfers (written at exit)
-     *   resp[1] = final status/ACK byte (written at exit)  
-     *   resp[2..]: read data, 4 bytes LE per read transfer
-     *
-     * Original code:
-     *   sb a5(=s0+0xB count), 0x41(s2)    -> resp[0]
-     *   sb a5(=s0+0xC status), 0x42(s2)   -> resp[1]
-     *   s1 = data_ptr - (resp_base+1), & 0xFF -> total length
-     */
-
     uint8_t count = req[2];
-    const uint8_t *req_ptr = &req[3];
-    uint8_t done = 0;
-    uint8_t last_ack = DAP_TRANSFER_OK;
+    const uint8_t *p = &req[3];
+    const uint8_t *end = req + req_len;
+    uint8_t done = 0, last_ack = DAP_TRANSFER_OK;
+    uint8_t *rd = &resp[2];
+    uint8_t i;
 
-    /* Read data starts after count and status bytes */
-    uint8_t *rd_ptr = &resp[2];
-
-    for (uint8_t i = 0; i < count && req_ptr < req + req_len; i++) {
-        uint8_t tr = *req_ptr++;
-        uint32_t data;
-        int ack;
+    for (i = 0; i < count && p < end; i++) {
+        uint8_t tr = *p++;
+        uint32_t data = 0;
+        uint8_t ack;
 
         if (!(tr & TR_RnW)) {
-            /* Write transfer: next 4 bytes are data (LE) */
-            if (req_ptr + 4 > req + req_len) break;
-            data = (uint32_t)req_ptr[0] | ((uint32_t)req_ptr[1]<<8) |
-                   ((uint32_t)req_ptr[2]<<16) | ((uint32_t)req_ptr[3]<<24);
-            req_ptr += 4;
+            if (p + 4u > end) break;
+            data = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                   ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+            p += 4;
             ack = swd_reg_write(tr, data);
         } else {
-            /* Read transfer: append 4-byte LE data to response */
             ack = swd_reg_read(tr, &data);
-            rd_ptr[0] = data & 0xFF;
-            rd_ptr[1] = (data >> 8) & 0xFF;
-            rd_ptr[2] = (data >> 16) & 0xFF;
-            rd_ptr[3] = (data >> 24) & 0xFF;
-            rd_ptr += 4;
+            if (ack == DAP_TRANSFER_OK && (rd + 4u) <= resp + DAP_PACKET_SIZE) {
+                rd[0] = (uint8_t)data;          rd[1] = (uint8_t)(data >> 8);
+                rd[2] = (uint8_t)(data >> 16);  rd[3] = (uint8_t)(data >> 24);
+                rd += 4;
+            }
         }
-
         last_ack = ack;
         done++;
-        if (ack != DAP_TRANSFER_OK) break;   /* stop on WAIT/FAULT */
+        if (ack != DAP_TRANSFER_OK) break;
     }
 
-    /* Write count and status AFTER all transfers */
-    resp[0] = done;       /* number of completed transfers */
-    resp[1] = last_ack;   /* final status */
-    *resp_len = 2 + (uint8_t)(rd_ptr - &resp[2]);   /* total response length */
+    resp[0] = done;
+    resp[1] = last_ack;
+    *resp_len = (uint8_t)(2u + (uint32_t)(rd - &resp[2]));
 }
 
-/* ================================================================
- * DAP_TransferBlock handler
- * ================================================================ */
+/* ---- DAP_TransferBlock: [2..3]=count LE16, [4]=request, [5..] 数据 ---- */
 
 static void handle_transfer_block(const uint8_t *req, uint8_t req_len,
                                   uint8_t *resp, uint8_t *resp_len)
 {
-    /* Same as Transfer but all transfers have same request type */
-    handle_transfer(req, req_len, resp, resp_len);
+    uint16_t count = (uint16_t)(req[2] | ((uint16_t)req[3] << 8));
+    uint8_t tr = req[4];
+    const uint8_t *p = &req[5];
+    const uint8_t *end = req + req_len;
+    uint16_t done = 0;
+    uint8_t last_ack = DAP_TRANSFER_OK;
+    uint8_t *rd = &resp[4];                      /* 应答: echo|count16|ack|data */
+    uint16_t i;
+
+    for (i = 0; i < count && p < end; i++) {
+        uint32_t data = 0;
+        uint8_t ack;
+        if (!(tr & TR_RnW)) {
+            if (p + 4u > end) break;
+            data = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                   ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+            p += 4;
+            ack = swd_reg_write(tr, data);
+        } else {
+            ack = swd_reg_read(tr, &data);
+            if (ack == DAP_TRANSFER_OK && (rd + 4u) <= resp + DAP_PACKET_SIZE) {
+                rd[0] = (uint8_t)data;          rd[1] = (uint8_t)(data >> 8);
+                rd[2] = (uint8_t)(data >> 16);  rd[3] = (uint8_t)(data >> 24);
+                rd += 4;
+            }
+        }
+        last_ack = ack;
+        done++;
+        if (ack != DAP_TRANSFER_OK) break;
+    }
+
+    /* CMSIS-DAP v1 应答: [0]=echo, [1..2]=count LE16, [3]=final ACK, [4..]=read data */
+    resp[1] = (uint8_t)done;
+    resp[2] = (uint8_t)(done >> 8);
+    resp[3] = last_ack;
+    *resp_len = (uint8_t)(4u + (uint32_t)(rd - &resp[4]));
 }
 
-/* ================================================================
- * Main dispatcher
- * ================================================================ */
+/* ---- 主分发 ---- */
 
-void dap_process(uint8_t *req, uint8_t req_len, uint8_t *resp, uint8_t *resp_len)
+void dap_process(const uint8_t *req, uint8_t req_len, uint8_t *resp, uint8_t *resp_len)
 {
     uint8_t cmd = req[0];
+
     *resp_len = 1;
     resp[0] = cmd;
 
     switch (cmd) {
     case DAP_INFO:
-        if (req_len >= 2) {
+        if (req_len >= 2u) {
             switch (req[1]) {
-            case 0x01:  /* Capability */
-                resp[1] = 0x01;     /* SWD */
-                *resp_len = 2;
-                break;
-            case 0x02:  /* Packet count */
-                resp[1] = 1;
-                *resp_len = 2;
-                break;
-            case 0x02 + 1:  /* Packet size (0x03) */
-                resp[1] = 64; resp[2] = 0;  /* 64 bytes LE */
-                *resp_len = 3;
-                break;
-            case 0x04:  /* Firmware version string */
-                memcpy(&resp[1], "\x03" "v22", 4);
-                *resp_len = 5;
-                break;
-            default:
-                resp[1] = 0;
-                *resp_len = 2;
-                break;
+            case 0x01: resp[1] = 0x01; *resp_len = 2; break;             /* capability: SWD */
+            case 0x02: resp[1] = 1;    *resp_len = 2; break;             /* packet count */
+            case 0x03: resp[1] = DAP_PACKET_SIZE; resp[2] = 0; *resp_len = 3; break;
+            case 0x04: resp[1] = 3; memcpy(&resp[2], "1.0", 3); *resp_len = 5; break;
+            case 0x05: resp[1] = 3; memcpy(&resp[2], "WCH", 3); *resp_len = 5; break;
+            default:   resp[1] = 0;    *resp_len = 2; break;
             }
         }
         break;
 
     case DAP_HOST_STATUS:
-        break;   /* echo only */
+        break;                                   /* echo only */
 
     case DAP_CONNECT:
-        if (req_len >= 2 && req[1] == 1) {
+        if (req_len >= 2u && req[1] == 1u) {     /* DAP_PORT_SWD */
             dap_mode = 1;
-            wire_init();
-            wire_activate();
             resp[1] = 1;
         } else {
             resp[1] = 0;
@@ -286,11 +221,52 @@ void dap_process(uint8_t *req, uint8_t req_len, uint8_t *resp, uint8_t *resp_len
 
     case DAP_DISCONNECT:
         dap_mode = 0;
-        resp[1] = 0;
+        resp[1] = 0;                             /* 官方 WCH 非标准回 0 (report 08) */
+        *resp_len = 2;
+        break;
+
+    case DAP_TRANSFER_CONFIGURE:                 /* OpenOCD 连接序列必需 */
+        resp[1] = DAP_TRANSFER_OK;
         *resp_len = 2;
         break;
 
     case DAP_WRITE_ABORT:
+        resp[1] = DAP_TRANSFER_OK;
+        *resp_len = 2;
+        break;
+
+    case DAP_DELAY:                              /* [1..2]=us LE, 纯延时 */
+        if (req_len >= 3u) {
+            uint16_t us = (uint16_t)(req[1] | ((uint16_t)req[2] << 8));
+            uint32_t n = us;
+            while (n--) { Delay_Us(1); }
+        }
+        break;
+
+    case DAP_RESET_TARGET:
+        dmi_ndmreset_pulse();
+        resp[1] = DAP_TRANSFER_OK;
+        *resp_len = 2;
+        break;
+
+    case DAP_SWJ_CLOCK:                          /* [1..4]=Hz LE: 记录并映射速度档 */
+        if (req_len >= 5u) {
+            dap_clock_hz = (uint32_t)req[1] | ((uint32_t)req[2] << 8) |
+                           ((uint32_t)req[3] << 16) | ((uint32_t)req[4] << 24);
+            if      (dap_clock_hz <= 200000uL)  wire_set_speed(WIRE_SPD_GEAR1);
+            else if (dap_clock_hz <= 500000uL)  wire_set_speed(WIRE_SPD_GEAR2);
+            else                                 wire_set_speed(WIRE_SPD_GEAR3);
+        }
+        resp[1] = DAP_TRANSFER_OK;
+        *resp_len = 2;
+        break;
+
+    case DAP_SWJ_SEQUENCE:                       /* 线级序列 (复位/切换), DMI 桥下无意义 */
+        resp[1] = DAP_TRANSFER_OK;
+        *resp_len = 2;
+        break;
+
+    case DAP_SWD_CONFIGURE:
         resp[1] = DAP_TRANSFER_OK;
         *resp_len = 2;
         break;
@@ -301,11 +277,6 @@ void dap_process(uint8_t *req, uint8_t req_len, uint8_t *resp, uint8_t *resp_len
 
     case DAP_TRANSFER_BLOCK:
         handle_transfer_block(req, req_len, resp, resp_len);
-        break;
-
-    case DAP_SWD_CONFIGURE:
-        resp[1] = 0x00;
-        *resp_len = 2;
         break;
 
     default:
