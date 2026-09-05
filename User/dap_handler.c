@@ -108,7 +108,7 @@ static void handle_transfer(const uint8_t *req, uint8_t req_len,
     const uint8_t *p = &req[3];
     const uint8_t *end = req + req_len;
     uint8_t done = 0, last_ack = DAP_TRANSFER_OK;
-    uint8_t *rd = &resp[2];
+    uint8_t *rd = &resp[3];                  /* CMSIS-DAP: [echo][count][status][data] */
     uint8_t i;
 
     for (i = 0; i < count && p < end; i++) {
@@ -135,9 +135,11 @@ static void handle_transfer(const uint8_t *req, uint8_t req_len,
         if (ack != DAP_TRANSFER_OK) break;
     }
 
-    resp[0] = done;
-    resp[1] = last_ack;
-    *resp_len = (uint8_t)(2u + (uint32_t)(rd - &resp[2]));
+    /* CMSIS-DAP v1 应答: [0]=echo(dap_process 已置), [1]=count, [2]=final ACK, [3..]=data
+     * 官方 0x181FE: count/status 写在包基址+1/+2, 与 echo 在位一致 */
+    resp[1] = done;
+    resp[2] = last_ack;
+    *resp_len = (uint8_t)(3u + (uint32_t)(rd - &resp[3]));
 }
 
 /* ---- DAP_TransferBlock: [2..3]=count LE16, [4]=request, [5..] 数据 ---- */

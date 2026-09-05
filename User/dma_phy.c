@@ -26,7 +26,7 @@
 #define SLOT_MAX        48u
 static uint16_t slot_table[SLOT_MAX];
 
-#define RX_TIMEOUT_TICKS 17800uL    /* ~20ms (官方 TIM3 22.5ms 超时量级) */
+#define RX_TIMEOUT_TICKS 20000uL    /* ~22.5ms, 对齐官方 TIM3 超时量级 */
 
 /* ---- PA7 模式切换 (CFGLR bits[31:28]) ---- */
 
@@ -173,10 +173,11 @@ static uint32_t sdio_read_response(void)
 
         bit = (int)((GPIOA_INDR_REG >> SWDIO_BIT) & 1uL);
         result = (result << 1) | (uint32_t)bit;
-        if (bit == 0) {                              /* 目标拉低: 等其释放+超时 */
+        if (bit == 0) {                              /* 目标拉低: 等其释放, TIM4 计拍超时 */
+            SDIO_RX_TIM->CNT = 0;
             guard = RX_TIMEOUT_TICKS;
             while (!(GPIOA_INDR_REG & SWDIO_BSHR_SET)) {
-                if (--guard == 0uL) break;
+                if ((SDIO_RX_TIM->CNT > guard) || (--guard == 0uL)) break;
             }
         }
         SDIO_RX_TIM->CNT = 0;                        /* 帧间隔 ~2 拍 */
@@ -199,6 +200,10 @@ int sdio_xfer_write(uint8_t addr, uint32_t data)
     int n = build_write_frame(addr, data);
     pa7_mode(PA7_AF_PP);
     sdio_dma_send(n);
+    /* 释放: TIM3 停止后 AF 引脚电平不定, 切 GPIO 开漏驱高作空闲
+     * (对应官方"发完 PA9 输出高恢复空闲") */
+    pa7_mode(PA7_OD_GPIO);
+    GPIOA->BSHR = SWDIO_BSHR_SET;
     return 0;                                        /* 无线上 ACK */
 }
 

@@ -816,14 +816,9 @@ void DevEPhs_IN_Deal(UINT8 l) {
  * @return  none
  */
 void DevEPhs_OUT_Deal(UINT8 l) {
-    UINT8 EP2_Tx_Cnt;
+    /* 数据留在 Ep2Buffer, 由主循环分发 (0x81->EP1 vendor, 其余->DAP)。
+     * 不得在此自发应答: 旧版在此回 2 字节 00 00 会污染 DAP 应答流
+     * (2026-09-06 自查 B15 修复)。 */
     (void)l;
-    /* TODO(phase 1): 81/82 debugger command dispatch goes here.
-       The IAP RecData_Deal()/ERR_End/ERR_ERROR handler and EP2_Rx_Buffer
-       were removed in cleanup. OUT data stays in Ep2Buffer for now. */
-    Ep2Buffer[64] = 0x00;
-    Ep2Buffer[65] = 0x00;
-    EP2_Tx_Cnt = 2;
-    DevEPhs_IN_Deal(EP2_Tx_Cnt);
 }
 

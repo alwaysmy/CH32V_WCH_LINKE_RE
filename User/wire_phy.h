@@ -23,6 +23,7 @@ void    wire_session_reset(void);               /* 0x0D-01 的两线初始化 (�
 void    wire_set_speed(uint8_t gear);           /* 0/1/2/3, attach 默认 1 */
 uint8_t wire_get_speed(void);
 void    wire_delay_ticks(uint32_t ticks);       /* TIM2 tick 延时 (1 tick=1.125us) */
+void    wire_pullup_assist(uint8_t on);         /* PA6 1K 上拉辅助 (attach 后静态为 on) */
 
 int     wire_xfer(uint8_t addr, uint8_t op, uint32_t *data); /* op: 1读 2写, 返回 WIRE_ACK/NACK */
 int     dmi_write(uint8_t addr, uint32_t v);

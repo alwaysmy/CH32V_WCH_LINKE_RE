@@ -53,16 +53,17 @@ static inline void sclk_high(void) { GPIOA_BSHR_REG = SWCLK_BSHR_SET; }
 static inline void sclk_low(void)  { GPIOA_BCR_REG  = SWCLK_BSHR_SET; }
 static inline int  sdio_read(void) { return (int)((GPIOA_INDR_REG >> SWDIO_BIT) & 1uL); }
 
-/* 外部 1K 上拉辅助 (PA6): 输入段驱高补强, 输出段必须断开 */
-static inline void pullup_on(void)
+/* 外部 1K 上拉辅助 (PA6, 对应官方 PC6 两阶段):
+ * boot 态浮空; 首次 attach 时切 50MHz 推挽输出高并永久保持
+ * (官方 PC6 激活后即静态偏置, 不随事务翻转) */
+void wire_pullup_assist(uint8_t on)
 {
-    GPIOA_CFGLR_REG = (GPIOA_CFGLR_REG & ~PULLUP_CFGLR_MASK) | PULLUP_OUT_PP;
-    GPIOA_BSHR_REG  = PULLUP_BSHR_SET;
-}
-
-static inline void pullup_off(void)
-{
-    GPIOA_CFGLR_REG = (GPIOA_CFGLR_REG & ~PULLUP_CFGLR_MASK) | PULLUP_IN_FLOAT;
+    if (on) {
+        GPIOA_CFGLR_REG = (GPIOA_CFGLR_REG & ~PULLUP_CFGLR_MASK) | PULLUP_OUT_PP;
+        GPIOA_BSHR_REG  = PULLUP_BSHR_SET;
+    } else {
+        GPIOA_CFGLR_REG = (GPIOA_CFGLR_REG & ~PULLUP_CFGLR_MASK) | PULLUP_IN_FLOAT;
+    }
 }
 
 /* ================================================================
@@ -176,8 +177,7 @@ static void wire_stop(void)
     sdio_output(); sdio_low();  half_bit();
     sclk_high();               half_bit();
     sdio_high();               half_bit();
-    pullup_on();               /* 空闲上拉由 PA6 辅助承担 */
-    sdio_input();  sdio_high();
+    sdio_input();  sdio_high();   /* 空闲: 内部上拉偏置 (PA6 辅助为静态) */
     sclk_release();
 }
 
@@ -192,7 +192,7 @@ static int wire_turn5_write(int pre_bias, int redrive)
 {
     int ack;
 
-    pullup_on();  sdio_input();  pullup_off();  sdio_input();   /* 1. 释放(ODR 不动) */
+    sdio_input();                                               /* 1. 释放(ODR 不动) */
     sclk_high(); half_bit(); sclk_low();                        /* 2. 时钟1 */
     if (pre_bias) sdio_high(); else sdio_low();                 /* 3. ODR 弱偏置 */
     half_bit();
@@ -206,7 +206,7 @@ static int wire_turn5_write(int pre_bias, int redrive)
     sdio_output();                                              /*    推挽夺回 */
     half_bit();
     sclk_high(); half_bit(); sclk_low();                        /* 7. 时钟4 */
-    pullup_on();  sdio_input();  pullup_off();  sdio_input();   /*    之后释放 */
+    sdio_input();                                               /*    之后释放 */
     half_bit();
     sclk_high(); half_bit(); sclk_low();                        /* 8. 时钟5 */
     if (redrive) sdio_high(); else sdio_low();
@@ -259,9 +259,6 @@ static int wire_read(uint8_t addr, uint32_t *data, int *ack1_out)
     send_bit(even_parity_u8(ab));
 
     /* TURN1: 释放(保持上拉偏置, 官方读路径无前置 ODR 下拉) */
-    pullup_on();
-    sdio_input();
-    pullup_off();
     sdio_input(); sdio_high();
     sclk_high(); half_bit(); sclk_low(); half_bit();     /* 时钟1 */
     sclk_high();                                         /* 时钟2 */
@@ -272,7 +269,6 @@ static int wire_read(uint8_t addr, uint32_t *data, int *ack1_out)
     sdio_low();
     sdio_output();
     sclk_high(); half_bit(); sclk_low(); half_bit();     /* 时钟4 */
-    pullup_on();
     sdio_input();  sdio_high();                          /* 释放, 上拉偏置 */
     sclk_high(); half_bit(); sclk_low(); half_bit();     /* 时钟5 */
 
@@ -281,14 +277,12 @@ static int wire_read(uint8_t addr, uint32_t *data, int *ack1_out)
     (void)recv_bit();
 
     /* TURN2 (读路径 2 拍变体, 树 A wire.c 已核): 时钟→ODR0→时钟高采样 */
-    pullup_off();
     sdio_output(); sdio_low();
     sclk_high(); half_bit(); sclk_low(); half_bit();
     sdio_low();
     sclk_high();
     ack2 = sdio_read();
     half_bit(); sclk_low(); half_bit();
-    pullup_off();
 
     wire_stop();
     if (ack1_out) *ack1_out = ack1;
@@ -335,6 +329,8 @@ int wire_attach_verify(void)
 {
     uint32_t d, v;
     int attempt;
+
+    wire_pullup_assist(1);                           /* 官方 PC6 第二阶段: 推挽高并保持 */
 
     for (attempt = 0; attempt < (int)LINK_ATTACH_RETRIES; attempt++) {
         d = LINK_MAGIC1_VAL;

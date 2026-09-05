@@ -158,6 +158,13 @@ static uint8_t dmi_read_target_u32(uint32_t addr, uint32_t *val)
     return (dmi_target_mem_read32(addr, val) != 0) ? 1u : 0u;
 }
 
+/* ChipID → 官方族号: V30x(0x305/0x307...)→6; 其余 TODO 按族表 @0x1C7A8 补 */
+static uint8_t chipid_to_family(uint32_t chipid)
+{
+    if (((chipid >> 16) & 0xFF0uL) == 0x300uL) return 6;
+    return (uint8_t)(chipid >> 24);
+}
+
 static uint8_t attach_and_ident(uint32_t *chipid)
 {
     if (wire_attach_verify() != WIRE_ACK) return 1;
@@ -204,7 +211,7 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
         }
         g_sess.session_open = 1;
         cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 0x05;
-        cmd_buf[3] = (uint8_t)(chipid >> 24);    /* 官方应答[3]=族字节 */
+        cmd_buf[3] = chipid_to_family(chipid);   /* demo 实测: 应答[3]=族号(V307=0x06) */
         cmd_buf[4] = (uint8_t)(chipid >> 24);
         cmd_buf[5] = (uint8_t)(chipid >> 16);
         cmd_buf[6] = (uint8_t)(chipid >> 8);
@@ -369,7 +376,7 @@ void cmd_parser_process(uint8_t *buf, uint8_t len)
     case 0x0B:  handle_group_0B(buf); return;
     case 0x0C:  handle_group_0C(buf); return;
     case 0x0D:  if (handle_group_0D(buf, len)) return;
-                ack_response(0x0D, buf[2]);
+                default_response();           /* 官方: 未命中子命令 → 82 81 01 FF */
                 return;
     case 0x0E:  ack_response(0x0E, buf[2]); break;      /* Phase 2: DisableDebug */
     case 0x11:  handle_group_11(buf); return;
