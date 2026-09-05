@@ -16,6 +16,10 @@
 - **时序**: TIM2/TIM3/TIM4 统一 1 tick=1.125us (PSC=SystemCoreClock*9/8e6-1, 96MHz→107);
   速度档 1/2/3 = 8/4/1 拍半位 + 0=nop; 单线槽表 ARR 4/9/2/48/0 与官方等宽。
 - **USB**: USBHS 控制器, HS PHY + FS 模式 (CONTROL=DMA|BUSY|FULL_SPEED, 官方同款), VID 1A86/PID 8012。
+  **双配置** (09-06 独立逆向发现): cfg1=复合 WinUSB+CDC (DAP 应答走 EP3 IN),
+  cfg2=原生 vendor (EP1 OUT/IN 命令应答, EP2 OUT/IN 数据流, proto 0x55)——
+  官方 McuCompilerDll/minichlink 走 cfg2, 驱动已含两份描述符并按索引分发;
+  EP1 OUT 由 main 任务 1a 消费并重挂载 RX。
 - **EP1 命令**: 对齐官方 McuCompilerDll — 0x08 应答 9B `82 08 06 <echo> <BE32> <dmistat>`;
   默认应答 4B `82 81 01 FF`; 0x0D-01 `82 0d 04 02 16 <var> 00`; attach=0x11(20B)。
   烧录流水线 (0x01/0x02/0x03/0x06/0x0A/0x0E) 为 Phase 2 占位, ramcode 从 minichlink blob 搬运。
@@ -26,6 +30,9 @@
   (参照值 0x30700528); ③ 单线 PWM 极性; ④ 读路径采样点 (g_wire_sample_phase 默认 0=升沿)。
 - ** bring-up 参照**: attach 读回 0x7D 高16位==0x5AA5 (60 次重试); dmstatus 官方真值 0x382
   (demo_81x08 实测, 此前 V307 自研引擎读垃圾数据即为未达此值)。
+- **Phase 2 TODO** (09-06 排查记录): ① 0x0D-04 GetROMRAM 应答应为 8B (现 4B);
+  ② `82 55 15 xx` 异步通知 (vendor proto=0x55 呼应); ③ 特定族变体魔数 0x5AA58401/403 @0x3C16;
+  ④ DAP SWJ_Pins(0x10)/TransferAbort(0x07) 补 no-op; ⑤ EP2 OUT bulk 数据流 (cfg2 下载通道)。
 - **工具链**: MounRiver GCC12 (riscv-wch-elf-), cygwin make; `cmake -B build -G "Unix Makefiles" && cmake --build build`。
   当前 15.7KB text / 2.8KB bss, 零警告。
 

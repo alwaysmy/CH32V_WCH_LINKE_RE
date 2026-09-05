@@ -24,8 +24,11 @@
 #include "sdi_printf.h"
 #include "dap_handler.h"
 
+extern u8 EP1_OUT_Flag;                 /* USBHS ISR 置位 (vendor 通道 EP1 OUT) */
+extern u8 EP1_Rx_Cnt;
 extern u8 EP2_OUT_Flag;                 /* USBHS ISR 置位 (usbhs_device.c:410) */
 extern u8 EP2_Rx_Cnt;
+
 
 int main(void)
 {
@@ -48,7 +51,18 @@ int main(void)
     printf("wire/sdio: init done (idle, no attach)\r\n");
 
     while (1) {
-        /* ---- 任务 1: EP2 命令分发 ---- */
+        /* ---- 任务 1a: EP1 OUT vendor 通道 (官方原生配置 cfg2: DLL/minichlink 走这里) ---- */
+        if (EP1_OUT_Flag) {
+            EP1_OUT_Flag = 0;
+            if (Ep1Buffer[0] == 0x81u) {
+                cmd_parser_process(Ep1Buffer, EP1_Rx_Cnt);   /* 应答经 EP1 IN */
+            }
+            /* ISR 处理 EP1 OUT 后置 NAK, 处理完必须重新挂载 */
+            USBHSD->UEP1_RX_CTRL = (USBHSD->UEP1_RX_CTRL & ~USBHS_EP_R_RES_MASK)
+                                    | USBHS_EP_R_RES_ACK;
+        }
+
+        /* ---- 任务 1b: EP2 命令分发 (复合配置 cfg1: WinUSB 接口) ---- */
         if (EP2_OUT_Flag) {
             static uint8_t resp_buf[64];         /* DAP 应答, 不大于包尺寸 */
             uint8_t resp_len = 0;
@@ -56,14 +70,16 @@ int main(void)
             EP2_OUT_Flag = 0;
 
             if (Ep2Buffer[0] == 0x81u) {
-                cmd_parser_process(Ep2Buffer, EP2_Rx_Cnt);   /* 应答内部自发 */
+                /* 兼容路径: 复合配置下无 EP1 OUT, vendor 包也走 EP2 OUT, 应答 EP3 IN */
+                cmd_parser_process(Ep2Buffer, EP2_Rx_Cnt);
             } else if (Ep2Buffer[0] <= 0x1Du) {
                 dap_process(Ep2Buffer, EP2_Rx_Cnt, resp_buf, &resp_len);
                 if (resp_len > 64u) resp_len = 64u;
-                if ((USBHSD->UEP2_TX_CTRL & USBHS_EP_T_RES_MASK) != USBHS_EP_T_RES_ACK) {
-                    memcpy(&Ep2Buffer[64], resp_buf, resp_len);
-                    USBHSD->UEP2_TX_LEN = resp_len;
-                    USBHSD->UEP2_TX_CTRL = (USBHSD->UEP2_TX_CTRL & ~USBHS_EP_T_RES_MASK)
+                /* DAP 应答走 EP3 IN (官方 cfg1: IF0 = EP2 OUT + EP3 IN) */
+                if ((USBHSD->UEP3_TX_CTRL & USBHS_EP_T_RES_MASK) != USBHS_EP_T_RES_ACK) {
+                    memcpy(&Ep3Buffer[64], resp_buf, resp_len);
+                    USBHSD->UEP3_TX_LEN = resp_len;
+                    USBHSD->UEP3_TX_CTRL = (USBHSD->UEP3_TX_CTRL & ~USBHS_EP_T_RES_MASK)
                                             | USBHS_EP_T_RES_ACK;
                 }
             }
