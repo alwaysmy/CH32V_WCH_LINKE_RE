@@ -532,13 +532,16 @@ void USBHS_IRQHandler(void) {
                     break;
 
                 case USB_DESCR_TYP_CONFIG:
-                    /* Get configuration descriptor: index0=复合(WinUSB+CDC) index1=原生 vendor */
+                    /* Get configuration descriptor — 与官方一致:
+                     * index0 = 原生 vendor 120B (EP1 OUT/IN 命令应答, 官方驱动/DLL/winusb 手动绑定都走这)
+                     * index1 = 复合 WinUSB+CDC 98B (DAP 视图, 备用)
+                     * 证据: demo 在 WinUSB 下用 EP1 OUT/EP1 IN -> 官方 index0 必含 EP1 OUT */
                     if (((pMySetupReqPak->wValue) & 0xff) == 0x01) {
-                        pDescr = MyCfgDescr_Vendor;
-                        len = MyCfgDescr_Vendor[2];
-                    } else {
                         pDescr = MyCfgDescr_HS;
                         len = MyCfgDescr_HS[2];
+                    } else {
+                        pDescr = MyCfgDescr_Vendor;
+                        len = MyCfgDescr_Vendor[2];
                     }
                     break;
 
