@@ -9,7 +9,7 @@
 ## 0. 2026-09-06 接手合并定稿（权威, 覆盖下文旧章节）
 
 - **物理层**: 全部重写为官方协议逐拍复刻（依据 kimi 规格书 + 09-06 二进制裁决,
-  见 handover_review_20260906\README.md §3）。帧 = START(读写变体) | {addr[6:0],RW}+偶校验
+  见 ..\..\re\reviews\handover_review_20260906\README.md §3）。帧 = START(读写变体) | {addr[6:0],RW}+偶校验
   | TURN1(5拍,拍2采样ACK) | 32bit+校验 | TURN2 | STOP, MSB 优先, NACK 原帧重发 201 次。
   旧文"一次 DMI 操作 = 两次 wire_xfer"、"无 START/STOP/校验"均为废弃结论。
 - **引脚**: PA5=SCLK, PA7=SDIO(两线+单线复用), PA6=1K 上拉辅助 (SPI 兼容排针)。
@@ -41,7 +41,7 @@
 - **工具链**: MounRiver GCC12 (riscv-wch-elf-), cygwin make; `cmake -B build -G "Unix Makefiles" && cmake --build build`。
   当前 15.7KB text / 2.8KB bss, 零警告。
 
-## 0.5 2026-10-24 第五轮静态收口（详见 handover_review_20260906\static-closure_usb-hang_20261024.md）
+## 0.5 2026-10-24 第五轮静态收口（详见 ..\..\re\reviews\handover_review_20260906\static-closure_usb-hang_20261024.md）
 
 - **官方 USB 卡死成因（逆向定位, 复现固件必须规避）**:
   ① 主循环 0x08002456 无超时自旋等 ISR 置 gp-0x7c0（= 等 EP0 vendor 请求字节, 在 ISR
@@ -63,8 +63,8 @@
   EP1_TX/RX、EP4_TX、EP3_TX 流控（0=ACK,2=NAK,3=STALL,bit3=TOG）。
 - **TIM8 PSC=17 未证实**（APP 无 sh→0x40013428 写入）[unknown], 上板实测。
 - **v2 忙标志映射**: TX 占用 gp-0x7c7(EP1)/-0x7c6(EP2)/-0x7c5(EP3); EP0 状态 -0x7c8/-0x7c9;
-  线模式 -0x7c2; 主机请求字节 -0x7c0/-0x7c1。ISR 全量反汇编存档 TEST_SCRIPTS\re_usb_isr.txt。
-- **Phase 2 资产就位**: 烧录流程参照已 vendor 至 `..\oss_refs\ch32v003fun\minichlink\`
+  线模式 -0x7c2; 主机请求字节 -0x7c0/-0x7c1。ISR 全量反汇编存档 ..\..\tools\TEST_SCRIPTS\re_usb_isr.txt。
+- **Phase 2 资产就位**: 烧录流程参照已 vendor 至 `..\..\refs\oss_refs\ch32v003fun\minichlink\`
   (ch5xx.c/chips.c)。官方固件内**无独立 ramcode blob 数据岛**——官方用 GPR 装载器以
   立即数推目标侧代码; 自研流水线可走 minichlink 式 blob 或同款 GPR 装载。
 - **WinUSB 认证**: 官方走 MS OS 2.0 描述符集 (@0x1C878, 含 WINUSB Registry Property)——
@@ -127,7 +127,7 @@ EnumLink → SetLinkIndex → OpenDevice → SetTargetChip
 ```
 
 ### EP1 命令 (81/82 协议，待实现)
-14 组命令 (0x01-0xFF)，完整映射见 `kimi_workspace/fw_cmd/03_command_map.md`
+14 组命令 (0x01-0xFF)，完整映射见 `../../re/protocol_specs/fw_cmd/03_command_map.md`
 
 ## 5. 固件结构
 
