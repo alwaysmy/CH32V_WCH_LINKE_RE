@@ -41,6 +41,30 @@
 - **工具链**: MounRiver GCC12 (riscv-wch-elf-), cygwin make; `cmake -B build -G "Unix Makefiles" && cmake --build build`。
   当前 15.7KB text / 2.8KB bss, 零警告。
 
+## 0.5 2026-10-24 第五轮静态收口（详见 handover_review_20260906\static-closure_usb-hang_20261024.md）
+
+- **官方 USB 卡死成因（逆向定位, 复现固件必须规避）**:
+  ① 主循环 0x08002456 无超时自旋等 ISR 置 gp-0x7c0（= 等 EP0 vendor 请求字节, 在 ISR
+  12 项跳转表 @0x1C49C 的 handler 里置位）——主机侧丢一次请求即永久锁死, 设备在线但
+  全端点失联; ② 默认中断向量 = `c.j $` 自死循环, 一次野中断全机挂死; ③ ISR 上下文
+  直接改写接收缓冲指针 gp-0x6d4（IAP 切换路径 0x2C5A）, 有竞态窗口。
+  **规避约束**: 所有等待加 TIM 超时 / 默认 IRQ = mret / ISR 先写标志后清 INT_FG /
+  总线 reset 事件复位全部等待标志 / 不在 ISR 改跨上下文指针。
+- **ChipID 地址改判**: 官方读 **0x1FFFF300**（×5 处）+ 0x1FFFF000/0x1FFFF01A/0x1FFFF00F/0x1FFFEF86;
+  0x1FFFF704/0x1FFFF7E8 固件中不存在 → 上板清单②核对目标改为 0x1FFFF300。
+- **变体魔数判据（TODO-3 落地）**: 族字节 ∈ {0x4E, 0x0F, 0x4B, (x&0xDF)==0x0B, 0xC6, (x&0xBF)==0x26}
+  → 0x5AA58401 写 reg 0x7E; 否则 0x5AA58403 写 reg 0x7D（0x3BE0-0x3C16, capstone 实证）。
+- **GetROMRAM（TODO-1 落地）**: 应答 8B（state[0x16]=8 @0x13FF2）, 载荷三指针
+  0x20000000/0x20001000/0x20003000。
+- **官方命令族再强化**: 0x47A6 = GPR 参数装载器（jal 0x8142 写 GPR 原语, a0=0xA..0xF 装载
+  目标 a0-a5 后执行）——官方"内存"操作 = Access Register(GPR) + 目标侧执行, progbuf 等价;
+  全镜像无 0x02xxxxxx 命令字。A/B: spec Access Memory vs GPR 装载两路线。
+- **新勘误**: 根文档 §5.2 "Config Byte @0x400230C0-FF" 为基址错误——vendor 0x81-0x84 实为
+  EP1_TX/RX、EP4_TX、EP3_TX 流控（0=ACK,2=NAK,3=STALL,bit3=TOG）。
+- **TIM8 PSC=17 未证实**（APP 无 sh→0x40013428 写入）[unknown], 上板实测。
+- **v2 忙标志映射**: TX 占用 gp-0x7c7(EP1)/-0x7c6(EP2)/-0x7c5(EP3); EP0 状态 -0x7c8/-0x7c9;
+  线模式 -0x7c2; 主机请求字节 -0x7c0/-0x7c1。ISR 全量反汇编存档 TEST_SCRIPTS\re_usb_isr.txt。
+
 ---
 
 
