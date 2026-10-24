@@ -64,9 +64,15 @@
 - **TIM8 PSC=17 未证实**（APP 无 sh→0x40013428 写入）[unknown], 上板实测。
 - **v2 忙标志映射**: TX 占用 gp-0x7c7(EP1)/-0x7c6(EP2)/-0x7c5(EP3); EP0 状态 -0x7c8/-0x7c9;
   线模式 -0x7c2; 主机请求字节 -0x7c0/-0x7c1。ISR 全量反汇编存档 TEST_SCRIPTS\re_usb_isr.txt。
+- **Phase 2 资产就位**: 烧录流程参照已 vendor 至 `..\oss_refs\ch32v003fun\minichlink\`
+  (ch5xx.c/chips.c)。官方固件内**无独立 ramcode blob 数据岛**——官方用 GPR 装载器以
+  立即数推目标侧代码; 自研流水线可走 minichlink 式 blob 或同款 GPR 装载。
+- **WinUSB 认证**: 官方走 MS OS 2.0 描述符集 (@0x1C878, 含 WINUSB Registry Property)——
+  复现固件需在 BOS 提供同款, 否则 Windows 不免驱。
 
 ---
 
+> ⚠️ **以下 §1-§6 为 2026-07-20 历史稿，仅存档**。§2（单配置 USB）、§3（"单线待实现"、TIM2 7ticks@48MHz）、§4（EP1 待实现）、§5（文件结构）均已被 §0/§0.5 取代——**编码时勿引用 §2-§5 的数值**，引脚表（§1）仍有效。
 
 ## 1. 引脚分配
 

@@ -4,6 +4,8 @@
 > 日期: 2026-05-20
 > 版本: RevB
 
+> ⚠️ **2026-10-24 存档标记**：本文早于双配置 USB 发现（第三轮 D16）。官方实为 cfg1 复合 + cfg2 原生 vendor 双配置，且 WinUSB 走 **MS OS 2.0 描述符**（官方固件 0x1C878 起，"WINUSB" Registry Property）。现状与编码约束以 `DESIGN_SPEC.md` §0/§0.5 为准，本文仅存档。
+
 ---
 
 ## 一、背景
