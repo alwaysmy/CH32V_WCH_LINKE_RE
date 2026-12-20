@@ -69,8 +69,25 @@ project("${PROJECT_NAME}" LANGUAGES C ASM CXX)
 add_compile_options(-fmacro-prefix-map=${CMAKE_SOURCE_DIR}=..)
 
 
+option(USE_CHERRYUSB "Use CherryUSB USBHS stack" ON)
+
+if(USE_CHERRYUSB)
+    set(USB_SRC_FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/User/usb_transport_cherryusb.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cherryusb/core/usbd_core.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cherryusb/class/cdc/usbd_cdc_acm.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cherryusb/port/ch32/ch32hs/usb_dc_usbhs.c"
+    )
+    set(USB_INC_FLAGS "-I\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/cherryusb/common\" -I\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/cherryusb/core\" -I\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/cherryusb/class/cdc\" -I\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/cherryusb/port/ch32/ch32hs\"")
+else()
+    set(USB_SRC_FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/User/wch_usbd_drv/ch32v30x_usbhs_device.c"
+    )
+    set(USB_INC_FLAGS "-I\"${CMAKE_CURRENT_SOURCE_DIR}/User/wch_usbd_drv\"")
+endif()
+
 set(SRC_FILES 
-"${CMAKE_CURRENT_SOURCE_DIR}/User/wch_usbd_drv/ch32v30x_usbhs_device.c"
+${USB_SRC_FILES}
 "${CMAKE_CURRENT_SOURCE_DIR}/User/ch32v30x_it.c"
 "${CMAKE_CURRENT_SOURCE_DIR}/User/main.c"
 "${CMAKE_CURRENT_SOURCE_DIR}/User/config.c"
@@ -112,7 +129,7 @@ set(SRC_FILES
 "${CMAKE_CURRENT_SOURCE_DIR}/Debug/debug.c"
 "${CMAKE_CURRENT_SOURCE_DIR}/Core/core_riscv.c"
 )
-set(CMAKE_C_FLAGS " -march=rv32imacxw -mabi=ilp32 -msmall-data-limit=8 -msave-restore -fmax-errors=20 -Os -fmessage-length=0 -fsigned-char -ffunction-sections -fdata-sections -fno-common -Wunused -Wuninitialized -g -I\"${CMAKE_CURRENT_SOURCE_DIR}/Debug\" -I\"${CMAKE_CURRENT_SOURCE_DIR}/Core\" -I\"${CMAKE_CURRENT_SOURCE_DIR}/User\" -I\"${CMAKE_CURRENT_SOURCE_DIR}/Peripheral/inc\" -I\"${CMAKE_CURRENT_SOURCE_DIR}/User/wch_usbd_drv\" -std=gnu99")
+set(CMAKE_C_FLAGS " -march=rv32imacxw -mabi=ilp32 -msmall-data-limit=8 -msave-restore -fmax-errors=20 -Os -fmessage-length=0 -fsigned-char -ffunction-sections -fdata-sections -fno-common -Wunused -Wuninitialized -g -I\"${CMAKE_CURRENT_SOURCE_DIR}/Debug\" -I\"${CMAKE_CURRENT_SOURCE_DIR}/Core\" -I\"${CMAKE_CURRENT_SOURCE_DIR}/User\" -I\"${CMAKE_CURRENT_SOURCE_DIR}/Peripheral/inc\" ${USB_INC_FLAGS} -std=gnu99")
 set(CMAKE_CXX_FLAGS " -march=rv32imacxw -mabi=ilp32 -msmall-data-limit=8 -msave-restore -fmax-errors=20 -Os -fmessage-length=0 -fsigned-char -ffunction-sections -fdata-sections -fno-common -Wunused -Wuninitialized -g -std=gnu++11 -fabi-version=0")
 set(CMAKE_ASM_FLAGS " -march=rv32imacxw -mabi=ilp32 -msmall-data-limit=8 -msave-restore -fmax-errors=20 -Os -fmessage-length=0 -fsigned-char -ffunction-sections -fdata-sections -fno-common -Wunused -Wuninitialized -g -I\"${CMAKE_CURRENT_SOURCE_DIR}/Startup\" -x assembler-with-cpp")
 
