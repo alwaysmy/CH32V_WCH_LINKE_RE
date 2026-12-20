@@ -530,14 +530,17 @@ int dmi_halt_target(void)
 {
     tim_timeout_t tout;
     uint32_t st = 0;
+    uint8_t halted = 0u;
 
     if (dmi_write_retry(DMI_DMCONTROL, 0x80000001uL, 0) != 0) return -1;
     tim_timeout_start_ms(&tout, 50u);
     while (!tim_timeout_expired(&tout)) {
         if (dmi_read_retry(DMI_DMSTATUS, &st, 0) == 0 && (st & (1uL << 9)) != 0uL) {
+            halted = 1u;
             break;
         }
     }
+    if (!halted) return -1;
     /* 清残留 ABSTRACTAUTO / cmderr 并执行 null read x0 (minichlink V307 兼容修复) */
     (void)dmi_write_retry(DMI_ABSTRACTAUTO, 0uL, 0);
     (void)dmi_write_retry(DMI_ABSTRACTCS, 0x00000700uL, 0);
@@ -550,16 +553,19 @@ int dmi_resume_target(void)
 {
     tim_timeout_t tout;
     uint32_t st = 0;
+    uint8_t acked = 0u;
 
     /* RISC-V Debug Spec §3.14.2: 置 resumereq -> 等 allresumeack(bit17) -> 清 resumereq */
     if (dmi_write_retry(DMI_DMCONTROL, 0x40000001uL, 0) != 0) return -1;
     tim_timeout_start_ms(&tout, 20u);
     while (!tim_timeout_expired(&tout)) {
         if (dmi_read_retry(DMI_DMSTATUS, &st, 0) == 0 && (st & (1uL << 17)) != 0uL) {
+            acked = 1u;
             break;
         }
     }
-    return dmi_write_retry(DMI_DMCONTROL, 0x00000001uL, 0);
+    if (dmi_write_retry(DMI_DMCONTROL, 0x00000001uL, 0) != 0) return -1;
+    return acked ? 0 : -1;
 }
 
 int dmi_ndmreset_pulse(void)

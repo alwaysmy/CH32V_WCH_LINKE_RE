@@ -472,11 +472,11 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
     case 0x14: board_rst_drive(1); break;        /* SetRSTPin(1) */
     case 0x15: board_rst_drive(2); break;        /* SetRSTPin Hi-Z */
 
-    case 0x17: { /* GetROMRAM 新 (0x14AD0): 读目标 0x20001802, 应答[3]=值>>5 */
+    case 0x17: { /* GetROMRAM 新 (0x14AD0): 读目标 0x20001802 (对齐读 0x20001800 取高半字), 应答[3]=值>>5 */
         uint32_t val = 0;
-        (void)dmi_read_target_u32(0x20001802uL, &val);
+        (void)dmi_read_target_u32(0x20001800uL, &val);
         cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 0x04;
-        cmd_buf[3] = (uint8_t)(val >> 5);
+        cmd_buf[3] = (uint8_t)((val >> 16) >> 5);
         send_response(4);
         return 1;
     }

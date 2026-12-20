@@ -75,16 +75,21 @@ void board_rst_init(void)
 
 void board_rst_drive(uint8_t level)
 {
+    GPIO_InitTypeDef g;
+    g.GPIO_Pin   = RST_PIN;
+    g.GPIO_Speed = GPIO_Speed_50MHz;
+
     if (level == 0u) {
-        RST_PORT->BCR  = RST_BSHR_SET;              /* 拉低 */
+        RST_PORT->BCR  = RST_BSHR_SET;              /* 先置低再切推挽防毛刺 */
+        g.GPIO_Mode    = GPIO_Mode_Out_PP;
+        GPIO_Init(RST_PORT, &g);
     } else if (level == 1u) {
-        RST_PORT->BSHR = RST_BSHR_SET;              /* 驱高 */
+        RST_PORT->BSHR = RST_BSHR_SET;              /* 先置高再切推挽防毛刺 */
+        g.GPIO_Mode    = GPIO_Mode_Out_PP;
+        GPIO_Init(RST_PORT, &g);
     } else {
         /* 浮空 (Hi-Z), 对应官方 SetRSTPin(other) */
-        GPIO_InitTypeDef g;
-        g.GPIO_Pin   = RST_PIN;
-        g.GPIO_Mode  = GPIO_Mode_IN_FLOATING;
-        g.GPIO_Speed = GPIO_Speed_50MHz;
+        g.GPIO_Mode    = GPIO_Mode_IN_FLOATING;
         GPIO_Init(RST_PORT, &g);
     }
 }
