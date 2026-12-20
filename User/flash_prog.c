@@ -266,6 +266,7 @@ static int flash_prog_commit_page(uint32_t flash_addr, uint16_t valid_len)
     uint32_t op_mask;
     uint16_t padded_len = (uint16_t)((valid_len + (TARGET_FLASH_PAGE_SIZE - 1u))
                                      & ~(TARGET_FLASH_PAGE_SIZE - 1u));
+    uint8_t use_per_4k;
 
     if (padded_len == 0u) padded_len = TARGET_FLASH_PAGE_SIZE;
     if (padded_len > TARGET_FLASH_BATCH_SIZE) padded_len = TARGET_FLASH_BATCH_SIZE;
@@ -274,14 +275,51 @@ static int flash_prog_commit_page(uint32_t flash_addr, uint16_t valid_len)
         memset(&s_page_buf[valid_len], 0xFF, (size_t)(padded_len - valid_len));
     }
 
-    if (tgt_sram_write_block(s_pipe.page_buf_addr, s_page_buf, (uint32_t)padded_len) != 0) {
-        s_pipe.last_err = 0xE2u;
-        return -1;
+    /* CH32V20x/V30x (family 5/6) 4KB 对齐整块未整片擦时:
+     *   用 1 次标准 4KB 页擦 (PER, ~16ms) 替代 16 次 256B 快速页擦 (FTPER, ~256ms),
+     *   并与 4KB SWD 写目标 SRAM (~14ms) 硬件并行重叠 (PROGBUF 仅访问 DM+SRAM, 不碰 Flash)! */
+    use_per_4k = (!s_pipe.mass_erased &&
+                  (g_sess.chip_family == 5u || g_sess.chip_family == 6u) &&
+                  (flash_addr & 0xFFFuL) == 0uL &&
+                  padded_len == 4096u) ? 1u : 0u;
+
+    if (use_per_4k) {
+        uint32_t ctlr = 0;
+        int sram_rc;
+
+        if (dmi_halt_target() != 0) { s_pipe.last_err = 0xE3u; return -1; }
+        if (tgt_flash_unlock() != 0) { s_pipe.last_err = 0xE4u; return -1; }
+        if (tgt_flash_wait_bsy(200uL) != 0) { s_pipe.last_err = 0xE5u; return -1; }
+        if (dmi_target_mem_read32(TGT_FLASH_CTLR, &ctlr) != 0) { s_pipe.last_err = 0xE6u; return -1; }
+        ctlr = (ctlr & ~(TGT_CTLR_PG | TGT_CTLR_MER | TGT_CTLR_OBPG | TGT_CTLR_OBER)) | TGT_CTLR_PER;
+        if (dmi_target_mem_write32(TGT_FLASH_CTLR, ctlr) != 0) { s_pipe.last_err = 0xE6u; return -1; }
+        if (dmi_target_mem_write32(TGT_FLASH_ADDR, flash_addr) != 0) { s_pipe.last_err = 0xE6u; return -1; }
+        if (dmi_target_mem_write32(TGT_FLASH_CTLR, ctlr | TGT_CTLR_STRT) != 0) { s_pipe.last_err = 0xE6u; return -1; }
+
+        /* 在 Flash 控制器硬件擦除本 4KB 的同时, 经 SWD 把 4KB 数据流式写入目标 SRAM */
+        sram_rc = tgt_sram_write_block(s_pipe.page_buf_addr, s_page_buf, (uint32_t)padded_len);
+
+        if (tgt_flash_wait_bsy(500uL) != 0) {
+            (void)dmi_target_mem_write32(TGT_FLASH_CTLR, ctlr & ~(TGT_CTLR_PER | TGT_CTLR_STRT));
+            s_pipe.last_err = 0xE7u;
+            return -1;
+        }
+        (void)dmi_target_mem_write32(TGT_FLASH_CTLR, ctlr & ~(TGT_CTLR_PER | TGT_CTLR_STRT));
+        (void)dmi_target_mem_write32(TGT_FLASH_STATR, 0x00000034uL);
+        if (sram_rc != 0) {
+            s_pipe.last_err = 0xE2u;
+            return -1;
+        }
+    } else {
+        if (tgt_sram_write_block(s_pipe.page_buf_addr, s_page_buf, (uint32_t)padded_len) != 0) {
+            s_pipe.last_err = 0xE2u;
+            return -1;
+        }
     }
 
     op_mask = RAMCODE_OP_UNLOCK | RAMCODE_OP_PROGRAM;
-    if (!s_pipe.mass_erased) {
-        op_mask |= RAMCODE_OP_PAGE_ERASE;                /* 未整片擦时做 256B 快速页擦, 支持 IAP/局部更新 */
+    if (!s_pipe.mass_erased && !use_per_4k) {
+        op_mask |= RAMCODE_OP_PAGE_ERASE;                /* 尾块/非4KB对齐/非V20x/V30x 走 256B 快速页擦 */
     }
     if (s_pipe.verify_en) {
         op_mask |= RAMCODE_OP_VERIFY;
