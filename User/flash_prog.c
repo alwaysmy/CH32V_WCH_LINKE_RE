@@ -149,8 +149,22 @@ typedef struct {
     uint8_t  verify_en;
     uint8_t  short_region;
     uint8_t  mass_erased;
+    uint8_t  read_bswap32;
     uint8_t  last_err;
 } flash_pipe_t;
+
+static void bswap32_buf(uint8_t *buf, uint32_t len)
+{
+    uint32_t i;
+    for (i = 0uL; i + 3uL < len; i += 4uL) {
+        uint8_t t0 = buf[i];
+        uint8_t t1 = buf[i + 1uL];
+        buf[i]       = buf[i + 3uL];
+        buf[i + 1uL] = buf[i + 2uL];
+        buf[i + 2uL] = t1;
+        buf[i + 3uL] = t0;
+    }
+}
 
 static flash_pipe_t s_pipe;
 static uint8_t s_ramcode_buf[TARGET_RAMCODE_MAX_LEN];
@@ -204,8 +218,10 @@ static int flash_prog_exec_ramcode(uint32_t op_mask, uint32_t flash_addr,
     uint32_t rc = 0;
 
     if (dmi_halt_target() != 0) { s_pipe.last_err = 0xD1u; return -1; }
-    /* 确保 DCSR.ebreakm=1 (bit15), 否则 ramcode 末尾 c.ebreak 会跳进 MTVEC 而非回 Debug Mode */
+    /* 确保 DCSR.ebreakm=1 (bit15) 且关掉目标全局中断 (mstatus.MIE=0)，
+     * 防止目标在运行原固件中断时被抢占跳进 MTVEC 导致 ramcode 超时 (0xE1) */
     if (dmi_write_csr(DMI_CSR_DCSR, 0x40008003uL) != 0) { s_pipe.last_err = 0xD2u; return -1; }
+    (void)dmi_write_csr(0x0300u, 0x00001800uL);
     if (dmi_write_gpr(2u, 0x20004000uL) != 0) { s_pipe.last_err = 0xD3u; return -1; }
     if (dmi_write_gpr(10u, op_mask) != 0) { s_pipe.last_err = 0xD4u; return -1; }
     if (dmi_write_gpr(11u, flash_addr) != 0) { s_pipe.last_err = 0xD5u; return -1; }
@@ -424,22 +440,14 @@ int flash_prog_commit_ramcode(uint8_t family)
     s_pipe.ramcode_addr  = resolve_ramcode_addr();
     s_pipe.page_buf_addr = resolve_page_buf_addr();
 
-    if (s_pipe.ramcode_rx_len > 0u) {
-        blob     = s_ramcode_buf;
-        blob_len = (uint32_t)((s_pipe.ramcode_rx_len + 3u) & ~3u);
-        if (blob_len > TARGET_RAMCODE_MAX_LEN) blob_len = TARGET_RAMCODE_MAX_LEN;
-        if (blob_len > (uint32_t)s_pipe.ramcode_rx_len) {
-            memset(&s_ramcode_buf[s_pipe.ramcode_rx_len], 0, blob_len - (uint32_t)s_pipe.ramcode_rx_len);
-        }
+    /* 始终加载与本固件 exec_ramcode 调用约定 (a0..a3) 匹配的内置 ramcode，
+     * 避免 wlink / WCH-LinkUtility 上传的官方专有 Flash OP blob 与本固件 ABI 不一致 */
+    if (family == 1u) {
+        blob     = s_bootloader_v1;
+        blob_len = sizeof(s_bootloader_v1);
     } else {
-        /* 兜底使用内置 minichlink ramcode: 族 1(V10x) 用 v1, 其余(V20x 族5 / V30x 族6) 用 v2 */
-        if (family == 1u) {
-            blob     = s_bootloader_v1;
-            blob_len = sizeof(s_bootloader_v1);
-        } else {
-            blob     = s_bootloader_v2;
-            blob_len = sizeof(s_bootloader_v2);
-        }
+        blob     = s_bootloader_v2;
+        blob_len = sizeof(s_bootloader_v2);
     }
 
     if (dmi_halt_target() != 0) {
@@ -497,13 +505,16 @@ static int flash_prog_stream_fill_next(uint8_t buf_idx)
             return -1;
         }
     }
+    if (s_pipe.read_bswap32) {
+        bswap32_buf(dst, 512uL);
+    }
     s_pipe.swd_pos += 512uL;
     s_pipe.pp_len[buf_idx] = 512u;
     return 0;
 }
 
-/* 0x02-06/0C: 开启读内存泵 (在 flash_prog_poll 中经 EP2 IN 流出) */
-int flash_prog_begin_read_pump(void)
+/* 0x02-06(LE)/0x02-0C(BE): 开启读内存泵 (在 flash_prog_poll 中经 EP2 IN 流出) */
+int flash_prog_begin_read_pump(uint8_t bswap32)
 {
     flash_prog_abort_active_stream();
     if (s_pipe.region_len == 0uL) {
@@ -521,6 +532,7 @@ int flash_prog_begin_read_pump(void)
     s_pipe.stream_active = 0u;
     s_pipe.pp_tx_idx     = 0u;
     s_pipe.pp_prefetched = 0u;
+    s_pipe.read_bswap32  = bswap32;
     s_pipe.state         = FLASH_PIPE_TX_READ;
     s_pipe.last_err      = 0u;
 
@@ -583,7 +595,21 @@ void flash_prog_on_ep2_out(const uint8_t *buf, uint16_t len)
             if (s_pipe.page_fill == TARGET_FLASH_BATCH_SIZE ||
                 s_pipe.region_pos >= s_pipe.region_len) {
                 uint32_t page_addr = s_pipe.region_base + s_pipe.region_pos - (uint32_t)s_pipe.page_fill;
-                if (flash_prog_commit_page(page_addr, s_pipe.page_fill) != 0) {
+                int commit_rc = flash_prog_commit_page(page_addr, s_pipe.page_fill);
+                uint8_t blk_ack[4];
+                tim_timeout_t tx_to;
+
+                blk_ack[0] = 0x41u;
+                blk_ack[1] = 0x01u;
+                blk_ack[2] = 0x01u;
+                blk_ack[3] = (commit_rc == 0) ? 0x04u : (s_pipe.last_err ? s_pipe.last_err : 0xFFu);
+                tim_timeout_start_ms(&tx_to, 50uL);
+                while (!usb_transport_ep_tx_ready(2u) && !tim_timeout_expired(&tx_to)) {
+                }
+                if (usb_transport_ep_tx_ready(2u)) {
+                    usb_transport_ep_send(2u, blk_ack, 4u);
+                }
+                if (commit_rc != 0) {
                     s_pipe.state = FLASH_PIPE_IDLE;
                     return;
                 }
@@ -650,6 +676,9 @@ void flash_prog_poll(void)
             s_pipe.state = FLASH_PIPE_IDLE;
             return;
         }
+        if (s_pipe.read_bswap32) {
+            bswap32_buf(s_page_buf, batch);
+        }
         s_pipe.read_buf_len = (uint16_t)batch;
         s_pipe.read_buf_pos = 0u;
     }
@@ -679,11 +708,63 @@ int flash_prog_check_rdp(void)
     return ((obr & (1uL << 1)) != 0uL) ? 1 : 2;
 }
 
-static int tgt_write_rdp_byte(uint32_t rdpr_word)
+static uint16_t ob_pack_byte(uint8_t b)
 {
-    uint32_t ctlr = 0;
+    return (uint16_t)b | ((uint16_t)(uint8_t)(~b) << 8);
+}
+
+static int tgt_write_rdp_byte(uint8_t rdpr_byte, uint8_t clear_wrp)
+{
+    uint32_t ctlr = 0, obr = 0, wpr = 0;
+    uint16_t ob[8];
+    uint16_t new_rdpr = ob_pack_byte(rdpr_byte);
+    int i;
 
     if (dmi_halt_target() != 0) return -1;
+
+    /* 备份现有 16 字节选项字节 (RDPR/USER/DATA0/DATA1/WRPR0..3), 防止 OBER 擦除丢失 SRAM_CODE_MODE 等配置 */
+    for (i = 0; i < 4; i++) {
+        uint32_t w = 0xFFFFFFFFuL;
+        if (dmi_target_mem_read32(TGT_OB_RDPR_ADDR + (uint32_t)i * 4uL, &w) != 0) {
+            w = 0xFFFFFFFFuL;
+        }
+        ob[i * 2]     = (uint16_t)(w & 0xFFFFuL);
+        ob[i * 2 + 1] = (uint16_t)(w >> 16);
+    }
+
+    /* 若已处于目标 RDP 状态且无需清 WRP / 修复擦除态(0xC639), 跳过擦写以保护 Option Bytes 寿命 */
+    if (ob[0] == new_rdpr &&
+        (!clear_wrp || (ob[1] != 0xC639u &&
+                        ob[4] == 0x00FFu && ob[5] == 0x00FFu &&
+                        ob[6] == 0x00FFu && ob[7] == 0x00FFu))) {
+        return 0;
+    }
+
+    /* 若因读保护导致 OB 内存不可读 (全 0xFFFF), 从 FLASH->OBR/WPR 恢复 USER/DATA0/DATA1/WRP */
+    if ((ob[1] == 0xFFFFu || ob[1] == 0xE339u) &&
+        dmi_target_mem_read32(TGT_FLASH_OBR, &obr) == 0 &&
+        dmi_target_mem_read32(TGT_FLASH_WPR, &wpr) == 0) {
+        ob[1] = ob_pack_byte((uint8_t)((obr >> 2) & 0xFFuL));
+        ob[2] = ob_pack_byte((uint8_t)((obr >> 10) & 0xFFuL));
+        ob[3] = ob_pack_byte((uint8_t)((obr >> 18) & 0xFFuL));
+        ob[4] = ob_pack_byte((uint8_t)(wpr & 0xFFuL));
+        ob[5] = ob_pack_byte((uint8_t)((wpr >> 8) & 0xFFuL));
+        ob[6] = ob_pack_byte((uint8_t)((wpr >> 16) & 0xFFuL));
+        ob[7] = ob_pack_byte((uint8_t)((wpr >> 24) & 0xFFuL));
+    }
+
+    ob[0] = new_rdpr;
+    if (clear_wrp) {
+        /* CH32V30x OBER 擦除态为 0xC639(对应 WRP=0x39 导致半数扇区写保护); 解除保护时恢复出厂默认 */
+        if (ob[1] == 0xC639u || ob[1] == 0xFFFFu) ob[1] = ob_pack_byte(0xBFu);
+        if (ob[2] == 0xC639u || ob[2] == 0xFFFFu) ob[2] = ob_pack_byte(0xFFu);
+        if (ob[3] == 0xC639u || ob[3] == 0xFFFFu) ob[3] = ob_pack_byte(0xFFu);
+        ob[4] = ob_pack_byte(0xFFu);
+        ob[5] = ob_pack_byte(0xFFu);
+        ob[6] = ob_pack_byte(0xFFu);
+        ob[7] = ob_pack_byte(0xFFu);
+    }
+
     if (tgt_flash_unlock() != 0) return -1;
     if (dmi_target_mem_write32(TGT_FLASH_OBKEYR, TGT_FLASH_KEY1) != 0) return -1;
     if (dmi_target_mem_write32(TGT_FLASH_OBKEYR, TGT_FLASH_KEY2) != 0) return -1;
@@ -697,27 +778,39 @@ static int tgt_write_rdp_byte(uint32_t rdpr_word)
     if (dmi_target_mem_write32(TGT_FLASH_CTLR, ctlr) != 0) return -1;
     if (tgt_flash_wait_bsy(500uL) != 0) return -1;
 
-    /* 写入新 RDPR 字 */
+    /* 按 16-bit 半字逐项回写全部 8 个选项字节 (CH32V30x 擦除态是 0xC639 而非 0xFFFF, 必须全部写入) */
     ctlr = (ctlr & ~(TGT_CTLR_OBER | TGT_CTLR_STRT)) | TGT_CTLR_OBPG;
     if (dmi_target_mem_write32(TGT_FLASH_CTLR, ctlr) != 0) return -1;
-    if (dmi_target_mem_write32(TGT_OB_RDPR_ADDR, rdpr_word) != 0) return -1;
-    if (tgt_flash_wait_bsy(500uL) != 0) return -1;
+    for (i = 0; i < 8; i++) {
+        if (dmi_target_mem_write16(TGT_OB_RDPR_ADDR + (uint32_t)i * 2uL, ob[i]) != 0) {
+            ctlr &= ~TGT_CTLR_OBPG;
+            (void)dmi_target_mem_write32(TGT_FLASH_CTLR, ctlr);
+            return -1;
+        }
+        if (tgt_flash_wait_bsy(500uL) != 0) {
+            ctlr &= ~TGT_CTLR_OBPG;
+            (void)dmi_target_mem_write32(TGT_FLASH_CTLR, ctlr);
+            return -1;
+        }
+    }
 
     ctlr &= ~TGT_CTLR_OBPG;
     (void)dmi_target_mem_write32(TGT_FLASH_CTLR, ctlr);
+    /* 触发一次复位并停核使新选项字节立即重载进 FLASH->OBR / FLASH->WPR */
+    (void)dmi_ndmreset_halt();
     return 0;
 }
 
 int flash_prog_disable_rdp(void)
 {
-    /* RDPR = 0xA5 (高字节取反 0x5A) → 解除读保护 */
-    return tgt_write_rdp_byte(0x00FF5AA5uL);
+    /* RDPR = 0xA5 (补码 0x5A) → 解除读保护与扇区写保护 */
+    return tgt_write_rdp_byte(0xA5u, 1u);
 }
 
 int flash_prog_enable_rdp(void)
 {
-    /* RDPR = 0x00 (非 0xA5) → 使能读保护 */
-    return tgt_write_rdp_byte(0x00FFFF00uL);
+    /* RDPR = 0x00 (补码 0xFF) → 使能读保护 (保留 USER/DATA/WRP) */
+    return tgt_write_rdp_byte(0x00u, 0u);
 }
 
 int flash_prog_check_rdp_ex(uint8_t *status_out)

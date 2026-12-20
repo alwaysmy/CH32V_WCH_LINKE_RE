@@ -38,7 +38,7 @@ int     flash_prog_mass_erase(void);                        /* 0x02-01 */
 int     flash_prog_begin_ramcode_rx(void);                  /* 0x02-05 */
 int     flash_prog_commit_ramcode(uint8_t family);          /* 0x02-07: 装入目标 SRAM */
 int     flash_prog_begin_write(uint8_t family, uint8_t verify); /* 0x02-02/03/04 */
-int     flash_prog_begin_read_pump(void);                   /* 0x02-06/0C */
+int     flash_prog_begin_read_pump(uint8_t bswap32);        /* 0x02-06(LE)/0C(BE) */
 
 /* EP2 OUT 数据流入口 & 主循环非阻塞轮询 (读内存泵 / 异常恢复) */
 void    flash_prog_on_ep2_out(const uint8_t *buf, uint16_t len);

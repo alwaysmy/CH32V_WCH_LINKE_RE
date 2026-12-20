@@ -66,18 +66,20 @@ static void default_response(void)
 
 static void ack_response(uint8_t group, uint8_t len_echo)
 {
+    (void)len_echo;
     cmd_buf[0] = 0x82;
     cmd_buf[1] = group;
-    cmd_buf[2] = len_echo;
+    cmd_buf[2] = 0x01;
     cmd_buf[3] = 0x01;
     send_response(4);
 }
 
 static void status_response(uint8_t group, uint8_t len_echo, uint8_t status)
 {
+    (void)len_echo;
     cmd_buf[0] = 0x82;
     cmd_buf[1] = group;
-    cmd_buf[2] = len_echo;
+    cmd_buf[2] = 0x01;
     cmd_buf[3] = status;
     send_response(4);
 }
@@ -133,8 +135,10 @@ static void handle_group_02(const uint8_t *buf, uint8_t len)
         rc = flash_prog_begin_ramcode_rx();
         break;
     case 0x06u:
+        rc = flash_prog_begin_read_pump(0u);
+        break;
     case 0x0Cu:
-        rc = flash_prog_begin_read_pump();
+        rc = flash_prog_begin_read_pump(1u);
         break;
     case 0x07u:
         rc = flash_prog_commit_ramcode(g_sess.chip_family);
@@ -150,7 +154,7 @@ static void handle_group_02(const uint8_t *buf, uint8_t len)
         rc = -1;
         break;
     }
-    status_response(0x02u, buf[2], (rc == 0) ? 0x01u : 0xFFu);
+    status_response(0x02u, buf[2], (rc == 0) ? sub : 0xFFu);
 }
 
 /* ================================================================
@@ -194,23 +198,17 @@ static void handle_group_06(const uint8_t *buf, uint8_t len)
         break;
     case 0x02u:
         rc = flash_prog_disable_rdp();
-        status_response(0x06u, buf[2], (rc == 0) ? 0x01u : 0xFFu);
+        status_response(0x06u, buf[2], (rc == 0) ? 0x02u : 0xFFu);
         break;
     case 0x03u:
         rc = flash_prog_enable_rdp();
-        status_response(0x06u, buf[2], (rc == 0) ? 0x01u : 0xFFu);
+        status_response(0x06u, buf[2], (rc == 0) ? 0x03u : 0xFFu);
         break;
     case 0x04u: {
         uint8_t st = 0;
         rc = flash_prog_check_rdp_ex(&st);
         g_sess.mcu_cfg[0] = st;
-        cmd_buf[0] = 0x82;
-        cmd_buf[1] = 0x06;
-        cmd_buf[2] = 0x08;
-        cmd_buf[3] = (rc == 0) ? st : 0xFFu;
-        memcpy(&cmd_buf[4], &g_sess.mcu_cfg[1], 6);
-        cmd_buf[10] = 0x00;
-        send_response(11);
+        status_response(0x06u, 1u, (rc == 0) ? st : 0xFFu);
         break;
     }
     default:
@@ -330,13 +328,14 @@ static void handle_group_0C(const uint8_t *buf, uint8_t len)
         return;
     }
     g_sess.chip_family = buf[3];
+    /* 官方 WCH 线协议语义 (wlink 实测): 1=High(6MHz), 2=Medium(4MHz), 3=Low(400kHz) */
     switch (buf[4]) {
     case 0u:
-    case 4u:  wire_set_speed(WIRE_SPD_GEAR0); break;     /* 超高速 nop 档 (~6-8MHz) */
-    case 1u:  wire_set_speed(WIRE_SPD_GEAR1); break;
-    case 2u:  wire_set_speed(WIRE_SPD_GEAR2); break;
-    case 3u:  wire_set_speed(WIRE_SPD_GEAR3); break;
-    case 0xFFu: wire_set_speed(WIRE_SPD_GEAR1); break;   /* 低速标志 */
+    case 1u:
+    case 4u:  wire_set_speed(WIRE_SPD_GEAR0); break;     /* High / 超高速 nop 档 */
+    case 2u:  wire_set_speed(WIRE_SPD_GEAR2); break;     /* Medium */
+    case 3u:
+    case 0xFFu: wire_set_speed(WIRE_SPD_GEAR1); break;   /* Low */
     default:  break;                                     /* 保持当前档 */
     }
     ack_response(0x0C, buf[2]);
@@ -364,9 +363,13 @@ static uint8_t chipid_to_family(uint32_t chipid)
 static uint8_t attach_and_ident(uint32_t *chipid)
 {
     tim_timeout_t to;
+    uint8_t saved_gear = wire_get_speed();
 
     dmi_invalidate_cache();
-    if (wire_attach_verify_family(g_sess.chip_family) != WIRE_ACK) return 1;
+    if (wire_attach_verify_family(g_sess.chip_family) != WIRE_ACK) {
+        wire_set_speed(saved_gear);
+        return 1;
+    }
     /* 官方激活第 5 步: dmstatus 轮询就绪 (TIM2 100ms 超时) 后 halt */
     tim_timeout_start_ms(&to, 100u);
     while (!tim_timeout_expired(&to)) {
@@ -402,6 +405,7 @@ static uint8_t attach_and_ident(uint32_t *chipid)
     } else {
         wire_set_g0_profile(0u);
     }
+    wire_set_speed(saved_gear);
     return 0;
 }
 
@@ -447,13 +451,12 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
         return 1;
     }
 
-    case 0x04: { /* GetROMRAM 旧 (0x14090): 8B 应答 (DESIGN_SPEC §0.5) */
-        uint32_t val = 0;
-        (void)dmi_read_target_u32(0x7EFFCuL, &val);
-        memset(cmd_buf, 0, 8);
-        cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 0x05;
-        cmd_buf[3] = (uint8_t)(val >> 6);
-        send_response(8);
+    case 0x04: { /* GetChipRomRamSplit: 读 FLASH->OBR (0x4002201C) bits[9:8], 官方应答 4B: 82 0D 01 <mode> */
+        uint32_t obr = 0;
+        (void)dmi_read_target_u32(0x4002201CuL, &obr);
+        cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 0x01;
+        cmd_buf[3] = (uint8_t)((obr >> 8) & 0x03uL);
+        send_response(4);
         return 1;
     }
 
@@ -490,6 +493,7 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
         case 0x00:
             sdi_printf_set_enable(1);
             g_sess.sdi_fwd = 1;
+            (void)dmi_resume_target();           /* 恢复目标运行以便输出 SDI printf */
             break;
         case 0x01:
             sdi_printf_set_enable(0);
@@ -499,7 +503,8 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
         case 0x03: g_sess.line_mode = 1; break;  /* 1 线 */
         default: break;
         }
-        break;
+        status_response(0x0Du, 1u, 0xEEu);
+        return 1;
     }
 
     case 0xF0: { /* 调试扩展 (官方未用子命令): 运行时内存访问 A/B 开关
@@ -590,6 +595,12 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
         return 1;
     }
 
+    case 0xFF: /* OptEnd / Detach: 官方应答 82 0D 01 FF */
+        flash_prog_reset();
+        cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 0x01; cmd_buf[3] = 0xFF;
+        send_response(4);
+        return 1;
+
     default:
         break;                                   /* 落默认应答 */
     }
@@ -602,7 +613,7 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
 
 static void handle_group_11(const uint8_t *buf, uint8_t len)
 {
-    uint32_t chipid = 0, uid_lo = 0, uid_hi = 0;
+    uint32_t chipid = 0, flash_sz = 0, uid_lo = 0, uid_hi = 0, uid_ex = 0;
 
     if (len < 4u) {
         default_response();
@@ -610,23 +621,29 @@ static void handle_group_11(const uint8_t *buf, uint8_t len)
     }
     g_sess.chip_family = buf[3];
     if (attach_and_ident(&chipid) != 0u) {
-        /* 失败: 官方回 20 字节全零 (demo 实测 attach 失败=全零) */
         memset(cmd_buf, 0, 20);
-        cmd_buf[0] = 0x82; cmd_buf[1] = 0x11; cmd_buf[2] = 0x14;
         send_response(20);
         return;
     }
+    (void)dmi_read_target_u32(0x1FFFF7E0uL, &flash_sz);
     (void)dmi_read_target_u32(TARGET_UID_ADDR, &uid_lo);
     (void)dmi_read_target_u32(TARGET_UID_ADDR + 4uL, &uid_hi);
+    (void)dmi_read_target_u32(TARGET_UID_ADDR + 8uL, &uid_ex);
 
+    /* 官方 v2.22 实测 20B 格式:
+     * [0..1]=FF FF, [2..3]=FlashSize_KB(BE16), [4..11]=UID(LE32+LE32),
+     * [12..15]=UID_EX(LE32), [16..19]=ChipID(BE32) */
     memset(cmd_buf, 0, 20);
-    cmd_buf[0] = 0x82; cmd_buf[1] = 0x11; cmd_buf[2] = 0x14;
-    /* UID 两个 LE u32 @ [4..11] (上位机 C# 解析位置) */
+    cmd_buf[0]  = 0xFFu;
+    cmd_buf[1]  = 0xFFu;
+    cmd_buf[2]  = (uint8_t)((flash_sz >> 8) & 0xFFuL);
+    cmd_buf[3]  = (uint8_t)(flash_sz & 0xFFuL);
     cmd_buf[4]  = (uint8_t)uid_lo;  cmd_buf[5]  = (uint8_t)(uid_lo >> 8);
     cmd_buf[6]  = (uint8_t)(uid_lo >> 16); cmd_buf[7] = (uint8_t)(uid_lo >> 24);
     cmd_buf[8]  = (uint8_t)uid_hi;  cmd_buf[9]  = (uint8_t)(uid_hi >> 8);
     cmd_buf[10] = (uint8_t)(uid_hi >> 16); cmd_buf[11] = (uint8_t)(uid_hi >> 24);
-    /* ChipID BE32 @ [16..19] */
+    cmd_buf[12] = (uint8_t)uid_ex;  cmd_buf[13] = (uint8_t)(uid_ex >> 8);
+    cmd_buf[14] = (uint8_t)(uid_ex >> 16); cmd_buf[15] = (uint8_t)(uid_ex >> 24);
     cmd_buf[16] = (uint8_t)(chipid >> 24);
     cmd_buf[17] = (uint8_t)(chipid >> 16);
     cmd_buf[18] = (uint8_t)(chipid >> 8);

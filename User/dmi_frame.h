@@ -54,6 +54,7 @@ int  dmi_target_mem_write32_progbuf(uint32_t addr, uint32_t v);
 
 int  dmi_target_mem_read32(uint32_t addr, uint32_t *v);
 int  dmi_target_mem_write32(uint32_t addr, uint32_t v);
+int  dmi_target_mem_write16(uint32_t addr, uint16_t v);
 int  dmi_target_mem_read_block(uint32_t addr, uint8_t *dst, uint32_t len);
 int  dmi_target_mem_write_block(uint32_t addr, const uint8_t *src, uint32_t len);
 int  dmi_read_stream_begin(uint32_t addr);

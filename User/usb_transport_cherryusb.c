@@ -14,9 +14,9 @@
 #define USBD_BUS_ID         0u
 #define USBD_VID            0x1A86u
 #ifndef USB_PID
-#define USB_PID             0x8012u  /* 0x8012: WinUSB RV-DAP; override -DUSB_PID=0x8010 for WCH-Link RV */
+#define USB_PID             0x8010u  /* 0x8010: Official WCH-LinkRV mode; override -DUSB_PID=0x8012 for DAP WinUSB */
 #endif
-#define USBD_BCD_DEVICE     0x0223u  /* Bump bcdDevice vs WCH drv so Windows refreshes descriptors */
+#define USBD_BCD_DEVICE     0x0224u  /* Bump bcdDevice so Windows refreshes descriptors */
 
 #define EP1_OUT_ADDR        0x01u
 #define EP1_IN_ADDR         0x81u

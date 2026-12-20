@@ -16,7 +16,10 @@
 #define CONFIG_USB_MEMCPY_DISABLE
 
 /* ================= USB Device Stack Configuration ================ */
+#define USB_FORCE_FS
+#ifndef USB_FORCE_FS
 #define CONFIG_USB_HS
+#endif
 
 #ifndef CONFIG_USBDEV_MAX_BUS
 #define CONFIG_USBDEV_MAX_BUS 1

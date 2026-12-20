@@ -148,6 +148,18 @@ int dmi_target_mem_write32(uint32_t addr, uint32_t v)
     return dmi_target_mem_write32_progbuf(addr, v);
 }
 
+/* 16-bit halfword write via Progbuf (sh x8, 0(x9); ebreak) — required for Option Bytes OBPG */
+int dmi_target_mem_write16(uint32_t addr, uint16_t v)
+{
+    if (dmi_write_retry(DMI_ABSTRACTAUTO, 0uL, 0) != 0) return -1;
+    if (dmi_write_retry(DMI_PROGBUF0, 0x00849023uL, 0) != 0) return -1;
+    if (dmi_write_retry(DMI_PROGBUF1, 0x00100073uL, 0) != 0) return -1;
+    if (dmi_write_gpr(9u, addr) != 0) return -1;
+    if (dmi_write_retry(DMI_DATA0, (uint32_t)v, 0) != 0) return -1;
+    if (dmi_write_retry(DMI_COMMAND, DMI_CMD_WRITE_GPR_EXEC(8u), 0) != 0) return -1;
+    return dmi_wait_abstract_done(20uL);
+}
+
 /* 确定性字间间隙 (~2.0 us @144MHz, 无 TIM2 相位抖动): 保证 8 MHz HSI 目标完成 4 条 PROGBUF 指令 */
 static inline void dmi_gear0_progbuf_gap(void)
 {

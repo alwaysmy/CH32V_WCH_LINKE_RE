@@ -98,16 +98,16 @@ int main(void)
         /* ---- 任务 3: SDI printf 转发 ---- */
         sdi_printf_poll();
 
-        /* ---- 任务 4: CDC 泵 (环 → EP1 IN, 非阻塞) ----
-         * 官方 CDC 输出为 EP1 IN 纯透传; 固件不查主机连接。 */
+        /* ---- 任务 4: CDC 泵 (SDI 环 → EP3 IN, 非阻塞) ----
+         * RV 配置下 IF2 CDC-Data 使用 EP3 IN (0x83); 避免与 IF0 EP1 IN 命令应答冲突。 */
         while (sdi_ring_count() > 0u) {
             uint8_t pkt[64];
             int cnt = 0;
-            if (!usb_transport_ep_tx_ready(1u))
+            if (!usb_transport_ep_tx_ready(3u))
                 break;                           /* 上一包未被取走 */
             while (cnt < 64 && sdi_ring_get(&pkt[cnt]) == 0) cnt++;
             if (cnt == 0) break;
-            usb_transport_ep_send(1u, pkt, (uint16_t)cnt);
+            usb_transport_ep_send(3u, pkt, (uint16_t)cnt);
         }
     }
 }
