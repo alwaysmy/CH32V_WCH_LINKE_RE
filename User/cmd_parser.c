@@ -581,6 +581,24 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
         return 1;
     }
 
+    case 0xF3: { /* USB 双模查询/切换: 81 0D 02 F3 <0=RV_FS | 1=DAP_HS | 0xFF=query> */
+        uint8_t cur = usb_transport_get_mode();
+        if (len >= 5u && (buf[4] == USB_MODE_RV_FS || buf[4] == USB_MODE_DAP_HS_WINUSB)) {
+            uint8_t target = buf[4];
+            cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 0x02;
+            cmd_buf[3] = 0xF3; cmd_buf[4] = target;
+            send_response(5);
+            if (target != cur) {
+                usb_transport_switch_mode_and_reset(target);
+            }
+            return 1;
+        }
+        cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 0x02;
+        cmd_buf[3] = 0xF3; cmd_buf[4] = cur;
+        send_response(5);
+        return 1;
+    }
+
     case 0xFE: { /* 读目标 u32 (0x14ED2): 应答 7B `82 0d 07 <BE32>` */
         uint32_t addr, val = 0;
         if (len < 8u) return 0;
@@ -680,10 +698,12 @@ void cmd_parser_process(uint8_t *buf, uint8_t len)
     case 0x11:  handle_group_11(buf, len); return;
     case 0xFE:  ack_response(0xFE, buf[2]); break;      /* 加解密暂保留最小应答 */
     case 0xFF:
-        if (len >= 4u && buf[3] == 0x41u) {             /* 模式切换 → 软复位 */
-            /* 官方: 置标志 + 0xBEEF0080 → PFIC_CFGR (0xE000E048) */
-            *(volatile uint32_t *)0xE000E048 = 0xBEEF0080uL;
-            return;                                     /* 不应答 (设备复位) */
+        if (len >= 4u && buf[3] == 0x41u) {             /* 模式切换 (wlink mode-switch): 0x8010 FS ↔ 0x8012 HS WinUSB */
+            uint8_t next_mode = (usb_transport_get_mode() == USB_MODE_RV_FS)
+                                ? USB_MODE_DAP_HS_WINUSB
+                                : USB_MODE_RV_FS;
+            usb_transport_switch_mode_and_reset(next_mode);
+            return;                                     /* 不应答 (设备复位重枚举) */
         }
         ack_response(0xFF, buf[2]);
         return;

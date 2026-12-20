@@ -16,9 +16,16 @@
 
 static uint8_t fwd_enabled = 0;
 
+/* ---- CDC 输出环形缓冲 (512B + 背压, 避免主机暂停读取时丢包) ---- */
+#define CDC_RING_SIZE 512u
+static uint8_t  cdc_ring[CDC_RING_SIZE];
+static volatile uint16_t ring_wr = 0, ring_rd = 0;
+
 void sdi_printf_set_enable(uint8_t enable)
 {
     if (enable && !fwd_enabled) {
+        ring_wr = 0;
+        ring_rd = 0;
         (void)dmi_write_retry(DMI_DATA0, 0, 0);      /* 清残留, 官方 ee00 行为 */
         Delay_Ms(1);
         fwd_enabled = 1;
@@ -28,11 +35,6 @@ void sdi_printf_set_enable(uint8_t enable)
 }
 
 uint8_t sdi_is_enabled(void) { return fwd_enabled; }
-
-/* ---- CDC 输出环形缓冲 ---- */
-#define CDC_RING_SIZE 128u
-static uint8_t  cdc_ring[CDC_RING_SIZE];
-static volatile uint16_t ring_wr = 0, ring_rd = 0;
 
 int sdi_ring_get(uint8_t *byte)
 {
@@ -47,6 +49,11 @@ uint16_t sdi_ring_count(void)
     return (uint16_t)((ring_wr - ring_rd) % CDC_RING_SIZE);
 }
 
+static uint16_t sdi_ring_free(void)
+{
+    return (uint16_t)((CDC_RING_SIZE - 1u) - sdi_ring_count());
+}
+
 void sdi_printf_poll(void)
 {
     uint32_t d0 = 0, d1 = 0;
@@ -54,6 +61,10 @@ void sdi_printf_poll(void)
     int i;
 
     if (!fwd_enabled) return;
+
+    /* 背压: 环形缓冲不足 7B 时暂不取走 DATA0, 让目标端自然等待 DATA0==0 握手,
+     * 既不丢包也不阻塞主循环处理 EP1/EP2 调试命令 */
+    if (sdi_ring_free() < 7u) return;
 
     if (dmi_read_retry(DMI_DATA0, &d0, 0) != 0) return;
 
@@ -82,7 +93,7 @@ void sdi_printf_poll(void)
 
     for (i = 0; i < (int)len; i++) {
         uint16_t next = (uint16_t)((ring_wr + 1u) % CDC_RING_SIZE);
-        if (next == ring_rd) break;                  /* 满: 官方会阻塞 MCU, 我们丢弃并仍握手 */
+        if (next == ring_rd) break;
         cdc_ring[ring_wr] = payload[i];
         ring_wr = next;
     }

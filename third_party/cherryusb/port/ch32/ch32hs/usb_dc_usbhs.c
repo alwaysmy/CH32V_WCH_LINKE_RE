@@ -67,6 +67,15 @@ __WEAK void usb_dc_low_level_deinit(void)
 {
 }
 
+__WEAK uint8_t usb_dc_ch32hs_want_high_speed(void)
+{
+#ifdef CONFIG_USB_HS
+    return 1u;
+#else
+    return 0u;
+#endif
+}
+
 int usb_dc_init(uint8_t busid)
 {
     uint32_t phy_delay;
@@ -87,11 +96,11 @@ int usb_dc_init(uint8_t busid)
     while (--phy_delay);
 
     USBHS_DEVICE->CONTROL = 0;
-#ifdef CONFIG_USB_HS
-    USBHS_DEVICE->CONTROL = USBHS_DMA_EN | USBHS_INT_BUSY_EN | USBHS_HIGH_SPEED;
-#else
-    USBHS_DEVICE->CONTROL = USBHS_DMA_EN | USBHS_INT_BUSY_EN | USBHS_FULL_SPEED;
-#endif
+    if (usb_dc_ch32hs_want_high_speed()) {
+        USBHS_DEVICE->CONTROL = USBHS_DMA_EN | USBHS_INT_BUSY_EN | USBHS_HIGH_SPEED;
+    } else {
+        USBHS_DEVICE->CONTROL = USBHS_DMA_EN | USBHS_INT_BUSY_EN | USBHS_FULL_SPEED;
+    }
 
     USBHS_DEVICE->INT_FG = 0xff;
     USBHS_DEVICE->INT_EN = 0;
@@ -109,6 +118,11 @@ int usb_dc_init(uint8_t busid)
 
 int usb_dc_deinit(uint8_t busid)
 {
+    (void)busid;
+    USBHS_DEVICE->INT_EN = 0;
+    USBHS_DEVICE->CONTROL &= ~USBHS_DEV_PU_EN;
+    USBHS_DEVICE->CONTROL |= USBHS_FORCE_RST;
+    usb_dc_low_level_deinit();
     return 0;
 }
 

@@ -6,6 +6,7 @@
 
 #include "usb_transport.h"
 #include "ch32v30x.h"
+#include "debug.h"
 #include "config.h"
 #include "usbd_core.h"
 #include "usbd_cdc_acm.h"
@@ -13,10 +14,12 @@
 
 #define USBD_BUS_ID         0u
 #define USBD_VID            0x1A86u
-#ifndef USB_PID
-#define USB_PID             0x8010u  /* 0x8010: Official WCH-LinkRV mode; override -DUSB_PID=0x8012 for DAP WinUSB */
-#endif
-#define USBD_BCD_DEVICE     0x0224u  /* Bump bcdDevice so Windows refreshes descriptors */
+#define USBD_PID_RV_FS      0x8010u  /* Official WCH-LinkRV (Full-Speed MPS=64, WCHLinkW64.SYS) */
+#define USBD_PID_DAP_HS     0x8012u  /* High-Speed 480Mbps MPS=512, MS OS 2.0 WinUSB + RV-DAP */
+#define USBD_BCD_DEVICE     0x0224u
+
+#define USB_MODE_MAGIC_RV_FS   0xA510u
+#define USB_MODE_MAGIC_DAP_HS  0xA512u
 
 #define EP1_OUT_ADDR        0x01u
 #define EP1_IN_ADDR         0x81u
@@ -28,13 +31,26 @@
 
 #define MS_OS_20_VENDOR_CODE 0x02u
 
-/* ---- Device Descriptor (USB 2.01 for BOS / MS OS 2.0) ---- */
-static const uint8_t s_dev_desc[18] = {
+static uint8_t s_usb_mode = USB_MODE_RV_FS;
+
+/* ---- Mode 0: Official WCH-LinkRV FS Device Descriptor (USB 2.00, PID=0x8010) ---- */
+static const uint8_t s_dev_desc_rv[18] = {
     0x12, 0x01,
-    0x01, 0x02,                                     /* bcdUSB = 2.01 */
+    0x00, 0x02,                                     /* bcdUSB = 2.00 (no BOS/MSOS20) */
     0xEF, 0x02, 0x01, 0x40,                         /* IAD composite, EP0 MPS=64 */
     (uint8_t)(USBD_VID & 0xFFu), (uint8_t)(USBD_VID >> 8),
-    (uint8_t)(USB_PID & 0xFFu),  (uint8_t)(USB_PID >> 8),
+    (uint8_t)(USBD_PID_RV_FS & 0xFFu), (uint8_t)(USBD_PID_RV_FS >> 8),
+    (uint8_t)(USBD_BCD_DEVICE & 0xFFu), (uint8_t)(USBD_BCD_DEVICE >> 8),
+    0x01, 0x02, 0x03, 0x01
+};
+
+/* ---- Mode 1: High-Speed WinUSB RV-DAP Device Descriptor (USB 2.01, PID=0x8012) ---- */
+static const uint8_t s_dev_desc_dap[18] = {
+    0x12, 0x01,
+    0x01, 0x02,                                     /* bcdUSB = 2.01 (enables BOS/MSOS20) */
+    0xEF, 0x02, 0x01, 0x40,                         /* IAD composite, EP0 MPS=64 */
+    (uint8_t)(USBD_VID & 0xFFu), (uint8_t)(USBD_VID >> 8),
+    (uint8_t)(USBD_PID_DAP_HS & 0xFFu), (uint8_t)(USBD_PID_DAP_HS >> 8),
     (uint8_t)(USBD_BCD_DEVICE & 0xFFu), (uint8_t)(USBD_BCD_DEVICE >> 8),
     0x01, 0x02, 0x03, 0x01
 };
@@ -95,10 +111,19 @@ static const uint8_t s_dev_qual_desc[10] = {
     0x0A, 0x06, 0x01, 0x02, 0xEF, 0x02, 0x01, 0x40, 0x01, 0x00
 };
 
-static const char *s_string_descs[] = {
+static const char *s_string_descs_rv[] = {
     (const char[]){ 0x09, 0x04 }, /* 0: LangID en-US */
     "wch.cn",                     /* 1: Manufacturer */
-    "WCH-LinkE RV-DAP",           /* 2: Product */
+    "WCH-LinkRV",                 /* 2: Product (official RV name) */
+    "0001A0000002",               /* 3: Serial */
+    "WCH-LinkRV",                 /* 4: IF0 WCH-LinkRV */
+    "WCH-LinkE CDC",              /* 5: IF1/IF2 CDC */
+};
+
+static const char *s_string_descs_dap[] = {
+    (const char[]){ 0x09, 0x04 }, /* 0: LangID en-US */
+    "wch.cn",                     /* 1: Manufacturer */
+    "WCH-LinkE RV-DAP",           /* 2: Product (HS WinUSB RV-DAP) */
     "0001A0000002",               /* 3: Serial */
     "WCH-LinkE RV-DAP",           /* 4: IF0 RV-DAP */
     "WCH-LinkE CDC",              /* 5: IF1/IF2 CDC */
@@ -156,13 +181,25 @@ static const struct usb_bos_descriptor s_bos = {
     .string_len = sizeof(s_bos_desc),
 };
 
-static const uint8_t *device_descriptor_cb(uint8_t speed)
+static const uint8_t *device_descriptor_rv_cb(uint8_t speed)
 {
     (void)speed;
-    return s_dev_desc;
+    return s_dev_desc_rv;
 }
 
-static const uint8_t *config_descriptor_cb(uint8_t speed)
+static const uint8_t *device_descriptor_dap_cb(uint8_t speed)
+{
+    (void)speed;
+    return s_dev_desc_dap;
+}
+
+static const uint8_t *config_descriptor_fs_cb(uint8_t speed)
+{
+    (void)speed;
+    return s_cfg_desc_fs;
+}
+
+static const uint8_t *config_descriptor_dap_cb(uint8_t speed)
 {
     return (speed == USB_SPEED_HIGH) ? s_cfg_desc_hs : s_cfg_desc_fs;
 }
@@ -181,21 +218,40 @@ static const uint8_t *device_quality_descriptor_cb(uint8_t speed)
     return s_dev_qual_desc;
 }
 
-static const char *string_descriptor_cb(uint8_t speed, uint8_t index)
+static const char *string_descriptor_rv_cb(uint8_t speed, uint8_t index)
 {
     (void)speed;
-    if (index >= (sizeof(s_string_descs) / sizeof(s_string_descs[0]))) {
+    if (index >= (sizeof(s_string_descs_rv) / sizeof(s_string_descs_rv[0]))) {
         return NULL;
     }
-    return s_string_descs[index];
+    return s_string_descs_rv[index];
 }
 
-static const struct usb_descriptor s_usb_desc = {
-    .device_descriptor_callback = device_descriptor_cb,
-    .config_descriptor_callback = config_descriptor_cb,
+static const char *string_descriptor_dap_cb(uint8_t speed, uint8_t index)
+{
+    (void)speed;
+    if (index >= (sizeof(s_string_descs_dap) / sizeof(s_string_descs_dap[0]))) {
+        return NULL;
+    }
+    return s_string_descs_dap[index];
+}
+
+static const struct usb_descriptor s_usb_desc_rv = {
+    .device_descriptor_callback = device_descriptor_rv_cb,
+    .config_descriptor_callback = config_descriptor_fs_cb,
+    .device_quality_descriptor_callback = NULL,
+    .other_speed_descriptor_callback = NULL,
+    .string_descriptor_callback = string_descriptor_rv_cb,
+    .msosv2_descriptor = NULL,
+    .bos_descriptor = NULL,
+};
+
+static const struct usb_descriptor s_usb_desc_dap = {
+    .device_descriptor_callback = device_descriptor_dap_cb,
+    .config_descriptor_callback = config_descriptor_dap_cb,
     .device_quality_descriptor_callback = device_quality_descriptor_cb,
     .other_speed_descriptor_callback = other_speed_descriptor_cb,
-    .string_descriptor_callback = string_descriptor_cb,
+    .string_descriptor_callback = string_descriptor_dap_cb,
     .msosv2_descriptor = &s_msosv2,
     .bos_descriptor = &s_bos,
 };
@@ -289,7 +345,16 @@ static void usbd_event_handler(uint8_t busid, uint8_t event)
     }
 }
 
-/* ---- CherryUSB low-level CH32V30x USBHS clock & NVIC hook ---- */
+/* ---- CherryUSB low-level CH32V30x USBHS speed & clock hooks ---- */
+uint8_t usb_dc_ch32hs_want_high_speed(void)
+{
+#ifdef USB_FORCE_FS
+    return 0u;
+#else
+    return (s_usb_mode == USB_MODE_DAP_HS_WINUSB) ? 1u : 0u;
+#endif
+}
+
 void usb_dc_low_level_init(void)
 {
     RCC_USBHSPLLCLKConfig(g_sysclk_using_hse ? RCC_HSBHSPLLCLKSource_HSE : RCC_HSBHSPLLCLKSource_HSI);
@@ -303,15 +368,51 @@ void usb_dc_low_level_init(void)
 
 /* ---- usb_transport.h implementation ---- */
 
+static uint8_t resolve_boot_usb_mode(void)
+{
+    uint16_t magic;
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_PWR | RCC_APB1Periph_BKP, ENABLE);
+    PWR_BackupAccessCmd(ENABLE);
+    magic = BKP_ReadBackupRegister(BKP_DR1);
+    if (magic == USB_MODE_MAGIC_RV_FS) {
+        return USB_MODE_RV_FS;
+    }
+    if (magic == USB_MODE_MAGIC_DAP_HS) {
+        return USB_MODE_DAP_HS_WINUSB;
+    }
+    return (USB_DEFAULT_MODE_HS_WINUSB) ? USB_MODE_DAP_HS_WINUSB : USB_MODE_RV_FS;
+}
+
+uint8_t usb_transport_get_mode(void)
+{
+    return s_usb_mode;
+}
+
+void usb_transport_switch_mode_and_reset(uint8_t mode)
+{
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_PWR | RCC_APB1Periph_BKP, ENABLE);
+    PWR_BackupAccessCmd(ENABLE);
+    BKP_WriteBackupRegister(BKP_DR1,
+        (mode == USB_MODE_DAP_HS_WINUSB) ? USB_MODE_MAGIC_DAP_HS : USB_MODE_MAGIC_RV_FS);
+    Delay_Ms(20);
+    NVIC_DisableIRQ(USBHS_IRQn);
+    usbd_deinitialize(USBD_BUS_ID);
+    Delay_Ms(60);
+    *(volatile uint32_t *)0xE000E048 = 0xBEEF0080uL;
+    for (;;) {}
+}
+
 void usb_transport_init(void)
 {
+    s_usb_mode   = resolve_boot_usb_mode();
     s_configured = 0u;
     s_bus_reset  = 0u;
     s_ep1_ready  = 0u;
     s_ep2_ready  = 0u;
     memset((void *)s_tx_busy, 0, sizeof(s_tx_busy));
 
-    usbd_desc_register(USBD_BUS_ID, &s_usb_desc);
+    usbd_desc_register(USBD_BUS_ID,
+        (s_usb_mode == USB_MODE_DAP_HS_WINUSB) ? &s_usb_desc_dap : &s_usb_desc_rv);
 
     usbd_add_interface(USBD_BUS_ID, &s_intf_rv);
     usbd_add_endpoint(USBD_BUS_ID, &s_ep2_in);

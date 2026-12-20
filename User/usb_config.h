@@ -16,7 +16,15 @@
 #define CONFIG_USB_MEMCPY_DISABLE
 
 /* ================= USB Device Stack Configuration ================ */
-#define USB_FORCE_FS
+/* Cold-boot default mode (overridable via -DUSB_DEFAULT_MODE_HS_WINUSB=1):
+ *   0 = PID 0x8010 (USB Full-Speed MPS=64, official WCH-LinkRV / wlink compatible)
+ *   1 = PID 0x8012 (USB High-Speed 480Mbps MPS=512, MS OS 2.0 WinUSB + RV-DAP)
+ * Runtime switching via `wlink mode-switch` (0xFF-41) or `0x0D-F3` persists across
+ * soft reset in BKP->DATAR1. Define -DUSB_FORCE_FS to lock PHY to Full-Speed. */
+#ifndef USB_DEFAULT_MODE_HS_WINUSB
+#define USB_DEFAULT_MODE_HS_WINUSB 0
+#endif
+
 #ifndef USB_FORCE_FS
 #define CONFIG_USB_HS
 #endif

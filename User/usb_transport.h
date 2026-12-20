@@ -20,7 +20,12 @@ typedef struct {
     uint16_t ep2_len;
 } usb_rx_events_t;
 
+#define USB_MODE_RV_FS          0u  /* PID=0x8010, Full-Speed MPS=64, Official WCH-LinkRV */
+#define USB_MODE_DAP_HS_WINUSB  1u  /* PID=0x8012, High-Speed MPS=512, MS OS 2.0 WinUSB + RV-DAP */
+
 void     usb_transport_init(void);
+uint8_t  usb_transport_get_mode(void);
+void     usb_transport_switch_mode_and_reset(uint8_t mode);
 void     usb_transport_irq_lock(void);
 void     usb_transport_irq_unlock(void);
 uint16_t usb_transport_bulk_mps(void);
