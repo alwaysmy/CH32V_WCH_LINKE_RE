@@ -10,6 +10,7 @@
 * microcontroller manufactured by Nanjing Qinheng Microelectronics.
 *******************************************************************************/
 #include "ch32v30x_usbfs_device.h"
+#include "config.h"
 /* Global define */
 /* OTH */
 #define pMySetupReqPakHD        ((PUSB_SETUP_REQ)EP0_DatabufHD)
@@ -144,7 +145,7 @@ void USBDeviceInit(void) {
 void USBFS_RCC_Init(void) {
 #ifdef CH32V30x_D8C
     RCC_USBCLK48MConfig( RCC_USBCLK48MCLKSource_USBPHY);
-    RCC_USBHSPLLCLKConfig( RCC_HSBHSPLLCLKSource_HSE);
+    RCC_USBHSPLLCLKConfig(g_sysclk_using_hse ? RCC_HSBHSPLLCLKSource_HSE : RCC_HSBHSPLLCLKSource_HSI);
     RCC_USBHSConfig( RCC_USBPLL_Div2);
     RCC_USBHSPLLCKREFCLKConfig( RCC_USBHSPLLCKREFCLK_4M);
     RCC_USBHSPHYPLLALIVEcmd(ENABLE);

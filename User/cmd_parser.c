@@ -2,52 +2,56 @@
  * @file    cmd_parser.c
  * @brief   EP1 vendor 命令解析 — 官方应答格式逐条对齐命令映射表
  *
- * 已实现 (bring-up 关键路径):
+ * Phase 1 (bring-up 关键路径):
  *   0x08 DMI 透传(9B 应答) / 0x0B 复位族 / 0x0C SetSpeed / 0x0D 控制族
  *   (01 版本, 02 芯片查询+attach, 04/17 ROMRAM, 06/07 QE, 13/14/15 RST,
- *    EE SDI 控制, FC/FD/FE, F8-FB 缓冲映射) / 0x11 AttachChip / 0xFF-41 复位
- * Phase 2 (烧录流水线): 0x01/0x02/0x03/0x06/0x0A/0x0E/0xFE — 目前回官方
- *   形状的最小应答, 接 ramcode 后补齐。
+ *    EE SDI 控制, F0 内存访问 A/B 开关, FC/FD/FE, F8-FB 缓冲映射) /
+ *   0x11 AttachChip / 0xFF-41 复位
+ * Phase 2 (烧录流水线):
+ *   0x01 SetWriteRegion / 0x02 Ramcode+Erase+Program+ReadPump /
+ *   0x03 SetReadRegion / 0x06 RDP 保护 / 0x0A SetWriteRegionShort /
+ *   0x0E DisableDebug
  */
 
 #include "cmd_parser.h"
 #include <string.h>
-#include "ch32v30x_usbhs_device.h"
+#include "usb_transport.h"
 #include "wire_phy.h"
 #include "dmi_frame.h"
 #include "dma_phy.h"
 #include "sdi_printf.h"
+#include "flash_prog.h"
 
 cmd_session_t g_sess;
 
 /* 应答组装缓冲 (独立于请求缓冲, 官方为 gp-0x7ac 响应块) */
 static uint8_t cmd_buf[64];
 
-/* 目标芯片 ID 寄存器 (CH32V30x, 待硬件核对 demo 参照值 0x30700528) */
-#define TARGET_CHIPID_ADDR      0x1FFFF704uL
-#define TARGET_UID_ADDR         0x1FFFF7E8uL
+/* 目标芯片 ID 寄存器: CH32V30x 标准 ESIG=0x1FFFF704 (0x30700528),
+ * 官方固件反汇编读取 0x1FFFF300; 先读 0x1FFFF704, 失败或全0/全F 回退 0x1FFFF300 */
+#define TARGET_CHIPID_ADDR          0x1FFFF704uL
+#define TARGET_CHIPID_FALLBACK_ADDR 0x1FFFF300uL
+#define TARGET_UID_ADDR             0x1FFFF7E8uL
 
-/* ---- 应答发送: EP1 IN(原生) 或 EP3 IN(复合 WinUSB), 忙则等待 ---- */
+/* ---- 应答发送: EP1 IN(原生) 或 EP3 IN(复合 WinUSB), TIM2 硬件超时防死等 ---- */
 uint8_t g_vendor_resp_ep = 1;
+
+static uint32_t read_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  |  (uint32_t)p[3];
+}
 
 static void send_response(uint8_t len)
 {
-    uint32_t guard = 2000000uL;
-    volatile uint8_t *tx_ctrl;
-    volatile uint16_t *tx_len;
-    UINT8 *buf;
+    tim_timeout_t to;
+    uint8_t ep = (g_vendor_resp_ep == 3u) ? 3u : 1u;
 
-    if (g_vendor_resp_ep == 3u) {
-        tx_ctrl = &USBHSD->UEP3_TX_CTRL; tx_len = &USBHSD->UEP3_TX_LEN; buf = &Ep3Buffer[64];
-    } else {
-        tx_ctrl = &USBHSD->UEP1_TX_CTRL; tx_len = &USBHSD->UEP1_TX_LEN; buf = &Ep1Buffer[64];
+    tim_timeout_start_ms(&to, 50u);
+    while (!usb_transport_ep_tx_ready(ep)) {
+        if (tim_timeout_expired(&to)) return; /* 主机 50ms 不取, 放弃本包 */
     }
-    while ((*tx_ctrl & USBHS_EP_T_RES_MASK) == USBHS_EP_T_RES_ACK) {
-        if (--guard == 0uL) return;          /* 主机不取, 放弃本包 */
-    }
-    memcpy(buf, cmd_buf, len);
-    *tx_len = len;
-    *tx_ctrl = (*tx_ctrl & ~USBHS_EP_T_RES_MASK) | USBHS_EP_T_RES_ACK;
+    usb_transport_ep_send(ep, cmd_buf, (uint16_t)len);
 }
 
 /* 默认应答: 4 字节 82 81 01 FF (官方 0x12D76: reply[1]=请求首字节) */
@@ -69,6 +73,167 @@ static void ack_response(uint8_t group, uint8_t len_echo)
     send_response(4);
 }
 
+static void status_response(uint8_t group, uint8_t len_echo, uint8_t status)
+{
+    cmd_buf[0] = 0x82;
+    cmd_buf[1] = group;
+    cmd_buf[2] = len_echo;
+    cmd_buf[3] = status;
+    send_response(4);
+}
+
+/* ================================================================
+ * 组 0x01 / 0x0A — 设置写入区域 (base BE32 + len BE32)
+ * 请求: 81 01 08 <addr BE32> <len BE32>
+ * ================================================================ */
+
+static void handle_group_01_0A(const uint8_t *buf, uint8_t len, uint8_t is_short)
+{
+    uint8_t group = is_short ? 0x0Au : 0x01u;
+    int rc = 0;
+
+    if (len >= 11u) {
+        uint32_t base = read_be32(&buf[3]);
+        uint32_t size = read_be32(&buf[7]);
+        g_sess.region_base = base;
+        g_sess.region_len  = size;
+        rc = flash_prog_set_region(base, size, g_sess.chip_family, is_short);
+    }
+    status_response(group, buf[2], (rc == 0) ? 0x01u : 0xFFu);
+}
+
+/* ================================================================
+ * 组 0x02 — 烧录流水线控制 (01 全擦 / 02..04 写 / 05 收 ramcode /
+ *           06,0C 读泵 / 07 装 ramcode / 08..0B 结束复位)
+ * ================================================================ */
+
+static void handle_group_02(const uint8_t *buf, uint8_t len)
+{
+    uint8_t sub;
+    int rc = 0;
+
+    if (len < 4u) {
+        default_response();
+        return;
+    }
+    sub = buf[3];
+
+    switch (sub) {
+    case 0x01u:
+        rc = flash_prog_mass_erase();
+        break;
+    case 0x02u:
+        rc = flash_prog_begin_write(g_sess.chip_family, 0u);
+        break;
+    case 0x03u:
+    case 0x04u:
+        rc = flash_prog_begin_write(g_sess.chip_family, 1u);
+        break;
+    case 0x05u:
+        rc = flash_prog_begin_ramcode_rx();
+        break;
+    case 0x06u:
+    case 0x0Cu:
+        rc = flash_prog_begin_read_pump();
+        break;
+    case 0x07u:
+        rc = flash_prog_commit_ramcode(g_sess.chip_family);
+        break;
+    case 0x08u:
+    case 0x09u:
+    case 0x0Au:
+    case 0x0Bu:
+        flash_prog_reset();
+        rc = 0;
+        break;
+    default:
+        rc = -1;
+        break;
+    }
+    status_response(0x02u, buf[2], (rc == 0) ? 0x01u : 0xFFu);
+}
+
+/* ================================================================
+ * 组 0x03 — 设置读取区域 (base BE32 + len BE32)
+ * 请求: 81 03 08 <addr BE32> <len BE32>
+ * ================================================================ */
+
+static void handle_group_03(const uint8_t *buf, uint8_t len)
+{
+    int rc = 0;
+
+    if (len >= 11u) {
+        uint32_t base = read_be32(&buf[3]);
+        uint32_t size = read_be32(&buf[7]);
+        g_sess.region_base = base;
+        g_sess.region_len  = size;
+        rc = flash_prog_set_read_region(base, size);
+    }
+    status_response(0x03u, buf[2], (rc == 0) ? 0x01u : 0xFFu);
+}
+
+/* ================================================================
+ * 组 0x06 — 读写保护 (01 查 / 02 解 / 03 设 / 04 扩展查)
+ * ================================================================ */
+
+static void handle_group_06(const uint8_t *buf, uint8_t len)
+{
+    uint8_t sub;
+    int rc;
+
+    if (len < 4u) {
+        default_response();
+        return;
+    }
+    sub = buf[3];
+
+    switch (sub) {
+    case 0x01u:
+        rc = flash_prog_check_rdp();
+        status_response(0x06u, buf[2], (rc >= 0) ? (uint8_t)rc : 0xFFu);
+        break;
+    case 0x02u:
+        rc = flash_prog_disable_rdp();
+        status_response(0x06u, buf[2], (rc == 0) ? 0x01u : 0xFFu);
+        break;
+    case 0x03u:
+        rc = flash_prog_enable_rdp();
+        status_response(0x06u, buf[2], (rc == 0) ? 0x01u : 0xFFu);
+        break;
+    case 0x04u: {
+        uint8_t st = 0;
+        rc = flash_prog_check_rdp_ex(&st);
+        g_sess.mcu_cfg[0] = st;
+        cmd_buf[0] = 0x82;
+        cmd_buf[1] = 0x06;
+        cmd_buf[2] = 0x08;
+        cmd_buf[3] = (rc == 0) ? st : 0xFFu;
+        memcpy(&cmd_buf[4], &g_sess.mcu_cfg[1], 6);
+        cmd_buf[10] = 0x00;
+        send_response(11);
+        break;
+    }
+    default:
+        default_response();
+        break;
+    }
+}
+
+/* ================================================================
+ * 组 0x0E — DisableDebug (关闭目标调试口)
+ * ================================================================ */
+
+static void handle_group_0E(const uint8_t *buf, uint8_t len)
+{
+    int rc;
+    if (len < 3u) {
+        default_response();
+        return;
+    }
+    rc = flash_prog_disable_debug();
+    status_response(0x0Eu, buf[2], (rc == 0) ? 0x01u : 0xFFu);
+}
+
 /* ================================================================
  * 组 0x08 — DMI 寄存器透传 (0x13662)
  * 请求: 81 08 06 <reg7> <data BE32> <op>
@@ -87,8 +252,7 @@ static void handle_group_08(const uint8_t *buf, uint8_t len)
         return;
     }
     reg     = buf[3];
-    payload = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) |
-              ((uint32_t)buf[6] << 8)  |  (uint32_t)buf[7];
+    payload = read_be32(&buf[4]);
     op      = buf[8];
 
     if (op == DMI_OP_READ) {
@@ -114,26 +278,39 @@ static void handle_group_08(const uint8_t *buf, uint8_t len)
  * 组 0x0B — Reset 族 (0x13904, 6 子命令)
  * ================================================================ */
 
-static void handle_group_0B(const uint8_t *buf)
+static void handle_group_0B(const uint8_t *buf, uint8_t len)
 {
+    if (len < 4u) {
+        default_response();
+        return;
+    }
     switch (buf[3]) {
     case 0x01:                                   /* Reset: 两线 ndmreset 脉冲 */
+        dmi_invalidate_cache();
+        wire_set_g0_profile(0u);
         dmi_ndmreset_pulse();
         break;
     case 0x02:
-        /* 族 2/3/7/8 专用复位, Phase 2 */
+        /* 族 2/3/7/8 专用复位: 执行 ndmreset + halt */
+        dmi_invalidate_cache();
+        wire_set_g0_profile(0u);
+        dmi_ndmreset_halt();
         break;
     case 0x03:
         /* 官方: 复位后按线模式归速度档 */
         wire_set_speed(WIRE_SPD_GEAR1);
         break;
     case 0x04:                                   /* RST 脚拉低 */
+        dmi_invalidate_cache();
         board_rst_drive(0);
         break;
     case 0x05:                                   /* RST 脚释放 */
+        dmi_invalidate_cache();
         board_rst_drive(1);
         break;
-    case 0x06:                                   /* ResetB (003 族), Phase 2 */
+    case 0x06:                                   /* ResetB (003 族) */
+        dmi_invalidate_cache();
+        dmi_ndmreset_pulse();
         break;
     default:
         break;
@@ -146,10 +323,16 @@ static void handle_group_0B(const uint8_t *buf)
  * DLL 语义: 1=慢档 2=中 3=快 (McuCompilerDll_使用指南 §3.3)
  * ================================================================ */
 
-static void handle_group_0C(const uint8_t *buf)
+static void handle_group_0C(const uint8_t *buf, uint8_t len)
 {
+    if (len < 5u) {
+        default_response();
+        return;
+    }
     g_sess.chip_family = buf[3];
     switch (buf[4]) {
+    case 0u:
+    case 4u:  wire_set_speed(WIRE_SPD_GEAR0); break;     /* 超高速 nop 档 (~6-8MHz) */
     case 1u:  wire_set_speed(WIRE_SPD_GEAR1); break;
     case 2u:  wire_set_speed(WIRE_SPD_GEAR2); break;
     case 3u:  wire_set_speed(WIRE_SPD_GEAR3); break;
@@ -168,28 +351,57 @@ static uint8_t dmi_read_target_u32(uint32_t addr, uint32_t *val)
     return (dmi_target_mem_read32(addr, val) != 0) ? 1u : 0u;
 }
 
-/* ChipID → 官方族号: V30x(0x305/0x307...)→6; 其余 TODO 按族表 @0x1C7A8 补 */
+/* ChipID → 官方族号: V30x(0x305x/0x307x)→6, V20x(0x20xx)→5, V003(0x003x)→9 */
 static uint8_t chipid_to_family(uint32_t chipid)
 {
-    if (((chipid >> 16) & 0xFF0uL) == 0x300uL) return 6;
+    uint32_t hi16 = (chipid >> 16) & 0xFFFFuL;
+    if ((hi16 & 0xFF00uL) == 0x3000uL) return 6u;
+    if ((hi16 & 0xFF00uL) == 0x2000uL) return 5u;
+    if ((hi16 & 0xFF00uL) == 0x0000uL && chipid != 0uL) return 9u;
     return (uint8_t)(chipid >> 24);
 }
 
 static uint8_t attach_and_ident(uint32_t *chipid)
 {
-    if (wire_attach_verify() != WIRE_ACK) return 1;
-    /* 官方激活第 5 步: dmstatus 轮询就绪后写 dmcontrol=0x80000001 (halt) */
-    {
+    tim_timeout_t to;
+
+    dmi_invalidate_cache();
+    if (wire_attach_verify_family(g_sess.chip_family) != WIRE_ACK) return 1;
+    /* 官方激活第 5 步: dmstatus 轮询就绪 (TIM2 100ms 超时) 后 halt */
+    tim_timeout_start_ms(&to, 100u);
+    while (!tim_timeout_expired(&to)) {
         uint32_t st = 0;
-        uint8_t  i;
-        for (i = 0; i < 50u; i++) {
-            if (dmi_read_retry(DMI_DMSTATUS, &st, 0) == 0 && st != 0uL) break;
-            Delay_Ms(2);
-        }
+        if (dmi_read_retry(DMI_DMSTATUS, &st, 0) == 0 && st != 0uL) break;
+        Delay_Ms(2);
     }
     dmi_halt_target();
+    {
+        uint32_t acs = 0uL;
+        if (dmi_read_retry(DMI_ABSTRACTCS, &acs, 0) == 0 && (acs & (1uL << 12)) != 0uL) {
+            /* 若目标上次残留 busy=1, 先发一次 ndmreset 恢复调试模块 */
+            (void)dmi_ndmreset_pulse();
+            dmi_halt_target();
+        }
+    }
     *chipid = 0;
-    (void)dmi_read_target_u32(TARGET_CHIPID_ADDR, chipid);   /* 编码待验证, 失败不阻断 */
+    {
+        int tries;
+        for (tries = 0; tries < 3; tries++) {
+            if (dmi_read_target_u32(TARGET_CHIPID_ADDR, chipid) == 0u &&
+                *chipid != 0uL && *chipid != 0xFFFFFFFFuL && *chipid != 0xE339E339uL) {
+                break;
+            }
+            (void)dmi_write_retry(DMI_ABSTRACTCS, 0x00000700uL, 0);
+        }
+    }
+    if (*chipid == 0uL || *chipid == 0xFFFFFFFFuL || *chipid == 0xE339E339uL) {
+        (void)dmi_read_target_u32(TARGET_CHIPID_FALLBACK_ADDR, chipid);
+    }
+    if (((*chipid >> 24) & 0xFFuL) == 0x30uL && dmi_boost_target_hsi_pll_72m() == 0) {
+        wire_set_g0_profile(1u);
+    } else {
+        wire_set_g0_profile(0u);
+    }
     return 0;
 }
 
@@ -197,13 +409,18 @@ static uint8_t attach_and_ident(uint32_t *chipid)
 static int handle_group_0D(const uint8_t *buf, uint8_t len)
 {
     uint32_t v;
-    uint8_t sub = buf[3];
+    uint8_t sub;
+
+    if (len < 4u) return 0;
+    sub = buf[3];
 
     switch (sub) {
-    case 0x01:   /* GetDeviceVersion (0x13D3C): 清会话 + 两线初始化 */
+    case 0x01:   /* GetDeviceVersion (0x13D3C): 清会话 + 两线/烧录流水线初始化 */
         memset(&g_sess, 0, sizeof(g_sess));
         g_sess.hw_variant = 1;                   /* LinkE 变体 */
         wire_session_reset();
+        dmi_invalidate_cache();
+        flash_prog_reset();
         cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 0x04;
         cmd_buf[3] = 0x02; cmd_buf[4] = 0x16;    /* BCD 2.22 (对齐 v2.22 官方) */
         cmd_buf[5] = g_sess.hw_variant ? 0x12 : 0x02;
@@ -226,16 +443,17 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
         cmd_buf[5] = (uint8_t)(chipid >> 16);
         cmd_buf[6] = (uint8_t)(chipid >> 8);
         cmd_buf[7] = (uint8_t)chipid;
-        send_response(9);
+        send_response(8);
         return 1;
     }
 
-    case 0x04: { /* GetROMRAM 旧 (0x14090): 读目标 0x7EFFC, 应答[3]=值>>6 */
+    case 0x04: { /* GetROMRAM 旧 (0x14090): 8B 应答 (DESIGN_SPEC §0.5) */
         uint32_t val = 0;
         (void)dmi_read_target_u32(0x7EFFCuL, &val);
-        cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 0x04;
+        memset(cmd_buf, 0, 8);
+        cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 0x05;
         cmd_buf[3] = (uint8_t)(val >> 6);
-        send_response(4);
+        send_response(8);
         return 1;
     }
 
@@ -263,10 +481,11 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
         return 1;
     }
 
-    case 0x18:                                   /* SetROMRAM 新 = 旧05|0x80, Phase 2 */
+    case 0x18:                                   /* SetROMRAM 新 */
         break;
 
     case 0xEE: { /* SDI 控制 (0x13BE6) */
+        if (len < 5u) break;
         switch (buf[4]) {
         case 0x00:
             sdi_printf_set_enable(1);
@@ -283,20 +502,68 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
         break;
     }
 
-    case 0xF8: g_sess.buf_ram0 = ((uint32_t)buf[4]<<24)|((uint32_t)buf[5]<<16)|((uint32_t)buf[6]<<8)|buf[7]; break;
-    case 0xF9: g_sess.buf_ram3 = ((uint32_t)buf[4]<<24)|((uint32_t)buf[5]<<16)|((uint32_t)buf[6]<<8)|buf[7]; break;
-    case 0xFA: g_sess.buf_ram2 = ((uint32_t)buf[4]<<24)|((uint32_t)buf[5]<<16)|((uint32_t)buf[6]<<8)|buf[7]; break;
-    case 0xFB: g_sess.buf_ram1 = ((uint32_t)buf[4]<<24)|((uint32_t)buf[5]<<16)|((uint32_t)buf[6]<<8)|buf[7]; break;
+    case 0xF0: { /* 调试扩展 (官方未用子命令): 运行时内存访问 A/B 开关
+                  * 请求: 81 0D 02 F0 <mode> (0=Spec 0x02200000, 1=GPR+Progbuf, 0xFF=仅查询)
+                  * 应答: 82 0D 03 F0 <当前模式> <last_err> */
+        if (len >= 5u && buf[4] <= 1u) {
+            g_dmi_mem_mode = buf[4];
+        }
+        cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 0x03;
+        cmd_buf[3] = 0xF0;
+        cmd_buf[4] = g_dmi_mem_mode;
+        cmd_buf[5] = flash_prog_last_error();
+        send_response(6);
+        return 1;
+    }
+
+    case 0xF1: { /* 调试扩展: 线层空闲电平 + 单次 wire_read 探针 */
+        uint8_t addr = (len >= 5u) ? buf[4] : DMI_DMSTATUS;
+        uint8_t diag[12];
+        wire_diag_probe(addr, diag);
+        cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 13u;
+        cmd_buf[3] = 0xF1;
+        memcpy(&cmd_buf[4], diag, 12u);
+        send_response(16);
+        return 1;
+    }
+
+    case 0xF2: { /* 调试扩展: Gear 0 实时时序标定 (pp, turn, rx_hi, rx_lo, pair_gap[, inter_gap, flags]) */
+        if (len >= 9u) {
+            g_g0_pp_loops        = buf[4];
+            g_g0_turn_loops      = buf[5];
+            g_g0_rx_hi_loops     = buf[6];
+            g_g0_rx_lo_loops     = buf[7];
+            g_g0_pair_gap_loops  = buf[8];
+            g_g0_inter_gap_loops = (len >= 10u) ? buf[9]  : buf[8];
+            g_g0_burst_flags     = (len >= 11u) ? buf[10] : 0u;
+        }
+        cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 8u;
+        cmd_buf[3] = 0xF2;
+        cmd_buf[4] = g_g0_pp_loops;
+        cmd_buf[5] = g_g0_turn_loops;
+        cmd_buf[6] = g_g0_rx_hi_loops;
+        cmd_buf[7] = g_g0_rx_lo_loops;
+        cmd_buf[8] = g_g0_pair_gap_loops;
+        cmd_buf[9] = g_g0_inter_gap_loops;
+        cmd_buf[10] = g_g0_burst_flags;
+        send_response(11);
+        return 1;
+    }
+
+    case 0xF8: if (len >= 8u) g_sess.buf_ram0 = read_be32(&buf[4]); break;
+    case 0xF9: if (len >= 8u) g_sess.buf_ram3 = read_be32(&buf[4]); break;
+    case 0xFA: if (len >= 8u) g_sess.buf_ram2 = read_be32(&buf[4]); break;
+    case 0xFB: if (len >= 8u) g_sess.buf_ram1 = read_be32(&buf[4]); break;
 
     case 0xFC:                                   /* SetClearFlashPara */
-        g_sess.clear_flash_para = buf[4];
+        if (len >= 5u) g_sess.clear_flash_para = buf[4];
         break;
 
     case 0xFD: { /* GetFlashSum (0x14B7A): attach 后读 addr 两字, 应答 8B
                     `82 0d 04 FD <b4> 00 00 00` (v2.22 无求和, b4=第一字低字节) */
-        uint32_t addr = ((uint32_t)buf[5]<<24)|((uint32_t)buf[6]<<16)|
-                        ((uint32_t)buf[7]<<8)|buf[8];
-        uint32_t w0 = 0, w1 = 0;
+        uint32_t addr, w0 = 0, w1 = 0;
+        if (len < 9u) return 0;
+        addr = read_be32(&buf[5]);
         (void)attach_and_ident(&v);
         (void)dmi_read_target_u32(addr, &w0);
         (void)dmi_read_target_u32(addr + 4uL, &w1);
@@ -310,9 +577,9 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
     }
 
     case 0xFE: { /* 读目标 u32 (0x14ED2): 应答 7B `82 0d 07 <BE32>` */
-        uint32_t addr = ((uint32_t)buf[4]<<24)|((uint32_t)buf[5]<<16)|
-                        ((uint32_t)buf[6]<<8)|buf[7];
-        uint32_t val = 0;
+        uint32_t addr, val = 0;
+        if (len < 8u) return 0;
+        addr = read_be32(&buf[4]);
         (void)dmi_read_target_u32(addr, &val);
         cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 0x07;
         cmd_buf[3] = (uint8_t)(val >> 24);
@@ -333,10 +600,14 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
  * 组 0x11 — AttachChip (0x152FC): 81 11 01 <family>, 应答 20 字节
  * ================================================================ */
 
-static void handle_group_11(const uint8_t *buf)
+static void handle_group_11(const uint8_t *buf, uint8_t len)
 {
     uint32_t chipid = 0, uid_lo = 0, uid_hi = 0;
 
+    if (len < 4u) {
+        default_response();
+        return;
+    }
     g_sess.chip_family = buf[3];
     if (attach_and_ident(&chipid) != 0u) {
         /* 失败: 官方回 20 字节全零 (demo 实测 attach 失败=全零) */
@@ -371,28 +642,28 @@ void cmd_parser_process(uint8_t *buf, uint8_t len)
 {
     uint8_t group;
 
-    if (len < 2u) return;
+    if (len < 3u) return;
     if (buf[0] != 0x81u) return;                 /* EP1 只认 0x81 前缀 */
 
     group = buf[1];
 
     switch (group) {
-    case 0x01:  ack_response(0x01, buf[2]); break;      /* Phase 2: 烧录区域 */
-    case 0x02:  ack_response(0x02, buf[2]); break;      /* Phase 2: ramcode 流水线 */
-    case 0x03:  ack_response(0x03, buf[2]); break;      /* Phase 2: 读内存泵 */
-    case 0x06:  ack_response(0x06, buf[2]); break;      /* Phase 2: 读写保护 */
+    case 0x01:  handle_group_01_0A(buf, len, 0u); return;
+    case 0x02:  handle_group_02(buf, len); return;
+    case 0x03:  handle_group_03(buf, len); return;
+    case 0x06:  handle_group_06(buf, len); return;
     case 0x08:  handle_group_08(buf, len); return;
-    case 0x0A:  ack_response(0x0A, buf[2]); break;      /* 官方亦为死命令 */
-    case 0x0B:  handle_group_0B(buf); return;
-    case 0x0C:  handle_group_0C(buf); return;
+    case 0x0A:  handle_group_01_0A(buf, len, 1u); return;
+    case 0x0B:  handle_group_0B(buf, len); return;
+    case 0x0C:  handle_group_0C(buf, len); return;
     case 0x0D:  if (handle_group_0D(buf, len)) return;
                 default_response();           /* 官方: 未命中子命令 → 82 81 01 FF */
                 return;
-    case 0x0E:  ack_response(0x0E, buf[2]); break;      /* Phase 2: DisableDebug */
-    case 0x11:  handle_group_11(buf); return;
-    case 0xFE:  ack_response(0xFE, buf[2]); break;      /* Phase 2: 加解密 */
+    case 0x0E:  handle_group_0E(buf, len); return;
+    case 0x11:  handle_group_11(buf, len); return;
+    case 0xFE:  ack_response(0xFE, buf[2]); break;      /* 加解密暂保留最小应答 */
     case 0xFF:
-        if (buf[3] == 0x41u) {                          /* 模式切换 → 软复位 */
+        if (len >= 4u && buf[3] == 0x41u) {             /* 模式切换 → 软复位 */
             /* 官方: 置标志 + 0xBEEF0080 → PFIC_CFGR (0xE000E048) */
             *(volatile uint32_t *)0xE000E048 = 0xBEEF0080uL;
             return;                                     /* 不应答 (设备复位) */

@@ -15,7 +15,7 @@
 
 #include <string.h>
 #include "debug.h"
-#include "ch32v30x_usbhs_device.h"
+#include "usb_transport.h"
 #include "config.h"
 #include "wire_phy.h"
 #include "dma_phy.h"
@@ -23,12 +23,7 @@
 #include "cmd_parser.h"
 #include "sdi_printf.h"
 #include "dap_handler.h"
-
-extern u8 EP1_OUT_Flag;                 /* USBHS ISR 置位 (vendor 通道 EP1 OUT) */
-extern u8 EP1_Rx_Cnt;
-extern u8 EP2_OUT_Flag;                 /* USBHS ISR 置位 (usbhs_device.c:410) */
-extern u8 EP2_Rx_Cnt;
-
+#include "flash_prog.h"
 
 int main(void)
 {
@@ -36,75 +31,83 @@ int main(void)
     SystemCoreClockUpdate();
     Delay_Init();
     USART_Printf_Init(115200);
-    printf("\r\n=== WCH-LinkE RE (merged 2026-09-06) clk=%lu ===\r\n",
+    printf("\r\n=== WCH-LinkE RE (Phase 2) clk=%lu ===\r\n",
            (unsigned long)SystemCoreClock);
 
-    /* USBHS: HS PHY + FS 模式 (官方同款, CONTROL=DMA|BUSY|FULL_SPEED) */
-    USBHS_RCC_Init();
-    USBHS_Device_Init(ENABLE);
-    NVIC_EnableIRQ(USBHS_IRQn);
+    /* USBHS 480M HS / FS 传输层初始化 (与协议层解耦) */
+    usb_transport_init();
     printf("usbhs: init done\r\n");
 
+    sdio_init();
     wire_init();
     board_rst_init();
-    sdio_init();
-    printf("wire/sdio: init done (idle, no attach)\r\n");
+    flash_prog_reset();
+    printf("wire/sdio/flash_prog: init done (idle, no attach)\r\n");
 
     while (1) {
-        /* ---- 任务 1a: EP1 OUT vendor 通道 (官方原生配置 cfg2: DLL/minichlink 走这里) ---- */
-        if (EP1_OUT_Flag) {
-            EP1_OUT_Flag = 0;
-            if (Ep1Buffer[0] == 0x81u) {
-                g_vendor_resp_ep = 1;                        /* 应答 EP1 IN */
-                cmd_parser_process(Ep1Buffer, EP1_Rx_Cnt);
-            }
-            /* ISR 处理 EP1 OUT 后置 NAK, 处理完必须重新挂载 */
-            USBHSD->UEP1_RX_CTRL = (USBHSD->UEP1_RX_CTRL & ~USBHS_EP_R_RES_MASK)
-                                    | USBHS_EP_R_RES_ACK;
+        usb_rx_events_t ev;
+
+        usb_transport_poll_events(&ev);
+
+        if (ev.bus_reset) {
+            flash_prog_reset();
         }
 
-        /* ---- 任务 1b: EP2 命令分发 (复合配置 cfg1: WinUSB 接口) ---- */
-        if (EP2_OUT_Flag) {
-            static uint8_t resp_buf[64];         /* DAP 应答, 不大于包尺寸 */
-            uint8_t resp_len = 0;
+        /* ---- 任务 1a: EP1 OUT vendor 通道 (官方原生配置 index0: DLL/minichlink 走这里) ---- */
+        if (ev.ep1_ready) {
+            uint8_t *ep1_buf = usb_transport_ep_rx_buf(1u);
+            if (ev.ep1_len > 0u && ep1_buf[0] == 0x81u) {
+                g_vendor_resp_ep = 1u;                       /* 应答 EP1 IN */
+                cmd_parser_process(ep1_buf, (uint8_t)(ev.ep1_len > 64u ? 64u : ev.ep1_len));
+            }
+            usb_transport_ep_rx_rearm(1u);
+        }
 
-            EP2_OUT_Flag = 0;
-
-            if (USBHS_Dev_Config == 2u) {
-                /* 原生配置下 EP2 OUT = 下载 bulk 数据流 (Phase 2: ramcode 通道), 暂丢弃 */
-            } else if (Ep2Buffer[0] == 0x81u) {
+        /* ---- 任务 1b: EP2 OUT (Phase 2 烧录数据流 / 复合配置 WinUSB+DAP) ---- */
+        if (ev.ep2_ready) {
+            uint8_t *ep2_buf = usb_transport_ep_rx_buf(2u);
+            if (flash_prog_ep2_accepts_packet(ep2_buf, ev.ep2_len)) {
+                /* 0x02-05 (ramcode) 或 0x02-02/03/04 (写 Flash 数据流) */
+                flash_prog_on_ep2_out(ep2_buf, ev.ep2_len);
+            } else if (ev.ep2_len > 0u && ep2_buf[0] == 0x81u) {
                 /* 复合配置: vendor 包走 EP2 OUT (WinUSB IF0), 应答 EP3 IN */
-                g_vendor_resp_ep = 3;
-                cmd_parser_process(Ep2Buffer, EP2_Rx_Cnt);
-            } else if (Ep2Buffer[0] <= 0x1Du) {
-                dap_process(Ep2Buffer, EP2_Rx_Cnt, resp_buf, &resp_len);
+                g_vendor_resp_ep = 3u;
+                cmd_parser_process(ep2_buf, (uint8_t)(ev.ep2_len > 64u ? 64u : ev.ep2_len));
+            } else if (ev.ep2_len > 0u && ep2_buf[0] <= 0x1Du) {
+                static uint8_t resp_buf[64];
+                uint8_t resp_len = 0;
+                tim_timeout_t to;
+
+                dap_process(ep2_buf, (uint8_t)(ev.ep2_len > 64u ? 64u : ev.ep2_len), resp_buf, &resp_len);
                 if (resp_len > 64u) resp_len = 64u;
-                /* DAP 应答走 EP3 IN (官方 cfg1: IF0 = EP2 OUT + EP3 IN) */
-                if ((USBHSD->UEP3_TX_CTRL & USBHS_EP_T_RES_MASK) != USBHS_EP_T_RES_ACK) {
-                    memcpy(&Ep3Buffer[64], resp_buf, resp_len);
-                    USBHSD->UEP3_TX_LEN = resp_len;
-                    USBHSD->UEP3_TX_CTRL = (USBHSD->UEP3_TX_CTRL & ~USBHS_EP_T_RES_MASK)
-                                            | USBHS_EP_T_RES_ACK;
+                /* DAP 应答走 EP3 IN (官方 index1: IF0 = EP2 OUT + EP3 IN) */
+                tim_timeout_start_ms(&to, 50u);
+                while (!usb_transport_ep_tx_ready(3u)) {
+                    if (tim_timeout_expired(&to)) break;
+                }
+                if (usb_transport_ep_tx_ready(3u)) {
+                    usb_transport_ep_send(3u, resp_buf, resp_len);
                 }
             }
+            usb_transport_ep_rx_rearm(2u);
         }
 
-        /* ---- 任务 2: SDI printf 转发 ---- */
+        /* ---- 任务 2: Phase 2 烧录/读内存泵轮询 (EP2 IN 非阻塞) ---- */
+        flash_prog_poll();
+
+        /* ---- 任务 3: SDI printf 转发 ---- */
         sdi_printf_poll();
 
-        /* ---- 任务 3: CDC 泵 (环 → EP1 IN, 非阻塞) ----
+        /* ---- 任务 4: CDC 泵 (环 → EP1 IN, 非阻塞) ----
          * 官方 CDC 输出为 EP1 IN 纯透传; 固件不查主机连接。 */
         while (sdi_ring_count() > 0u) {
             uint8_t pkt[64];
             int cnt = 0;
-            if ((USBHSD->UEP1_TX_CTRL & USBHS_EP_T_RES_MASK) == USBHS_EP_T_RES_ACK)
+            if (!usb_transport_ep_tx_ready(1u))
                 break;                           /* 上一包未被取走 */
             while (cnt < 64 && sdi_ring_get(&pkt[cnt]) == 0) cnt++;
             if (cnt == 0) break;
-            memcpy(&Ep1Buffer[64], pkt, (uint32_t)cnt);
-            USBHSD->UEP1_TX_LEN = (uint8_t)cnt;
-            USBHSD->UEP1_TX_CTRL = (USBHSD->UEP1_TX_CTRL & ~USBHS_EP_T_RES_MASK)
-                                    | USBHS_EP_T_RES_ACK;
+            usb_transport_ep_send(1u, pkt, (uint16_t)cnt);
         }
     }
 }

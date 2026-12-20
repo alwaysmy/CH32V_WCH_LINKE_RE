@@ -11,6 +11,8 @@ obj/
 *.lss
 bulid/*
 build
+build*/
+.worktree/
 
 # IDE - MounRiver Studio
 .mrs/

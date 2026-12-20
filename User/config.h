@@ -22,13 +22,26 @@
 #include "ch32v30x.h"
 
 /* ================================================================
+ * Debugger Clock Source Selection (144 MHz SYSCLK + USBHS PHY)
+ *   0 = HSE 优先，起振超时自动回退内部 HSI-PLL 144MHz (默认，兼顾 USBHS 精度与无晶振容错)
+ *   1 = 仅外部 8MHz HSE 晶振 (不回退)
+ *   2 = 仅内部 HSI-PLL 144MHz (无晶振板快速启动)
+ * ================================================================ */
+#ifndef DEBUGGER_CLK_MODE
+#define DEBUGGER_CLK_MODE       0u
+#endif
+
+extern volatile uint8_t g_sysclk_using_hse;
+
+/* ================================================================
  * GPIO Definitions (SPI-compatible debug header)
  * ================================================================ */
 
-/* 数据线 PA7: CFGLR bits[31:28] */
+/* 数据线 PA5 (当前实测台架接线 PA5->PA13/SWDIO, PA7->PA14/SWCLK; 后续单线 TIM3_CH2 需切回 PA7=SDIO):
+ * CFGLR bits[23:20] */
 #define SWDIO_PORT              GPIOA
-#define SWDIO_PIN               GPIO_Pin_7
-#define SWDIO_BIT               7u
+#define SWDIO_PIN               GPIO_Pin_5
+#define SWDIO_BIT               5u
 #define SWDIO_BSHR_SET          (1uL << SWDIO_BIT)
 /* CFGLR pin 字段值: 0b0011 推挽输出 50MHz; 0b1000 上/下拉输入 (ODR 选方向) */
 #define SWDIO_CFGLR_SHIFT       (SWDIO_BIT * 4u)
@@ -36,10 +49,10 @@
 #define SWDIO_OUT_PP            (0x3uL << SWDIO_CFGLR_SHIFT)
 #define SWDIO_IN_PUPD           (0x8uL << SWDIO_CFGLR_SHIFT)
 
-/* 时钟线 PA5: CFGLR bits[23:20] */
+/* 时钟线 PA7: CFGLR bits[31:28] */
 #define SWCLK_PORT              GPIOA
-#define SWCLK_PIN               GPIO_Pin_5
-#define SWCLK_BIT               5u
+#define SWCLK_PIN               GPIO_Pin_7
+#define SWCLK_BIT               7u
 #define SWCLK_BSHR_SET          (1uL << SWCLK_BIT)
 #define SWCLK_CFGLR_SHIFT       (SWCLK_BIT * 4u)
 #define SWCLK_CFGLR_MASK        (0xFuL << SWCLK_CFGLR_SHIFT)
@@ -112,7 +125,10 @@
 #define DMI_DMSTATUS            0x11
 #define DMI_ABSTRACTCS          0x16
 #define DMI_COMMAND             0x17
-#define DMI_PROGBUF0            0x18
+#define DMI_ABSTRACTAUTO        0x18
+#define DMI_PROGBUF0            0x20
+#define DMI_PROGBUF1            0x21
+#define DMI_PROGBUF2            0x22
 
 #define DMI_OP_READ             0x01
 #define DMI_OP_WRITE            0x02
@@ -121,11 +137,28 @@
 #define LINK_MAGIC1_ADDR        0x7Eu
 #define LINK_MAGIC1_VAL         0x5AA50401uL    /* 两线用 ...0401; 单线规格书为 ...0400 */
 #define LINK_MAGIC2_ADDR        0x7Du
-#define LINK_MAGIC2_VAL         0x5AA80403uL
+#define LINK_MAGIC2_VAL         0x5AA58403uL    /* 官方 0x3AA2: lui 0x5aa58 + addi 0x403 */
+#define LINK_VARIANT_MAGIC1_VAL 0x5AA58401uL    /* DESIGN_SPEC §0.5 TODO-3: 特定族写 0x7E */
+#define LINK_VARIANT_MAGIC2_VAL 0x5AA58403uL    /* DESIGN_SPEC §0.5 TODO-3: 常规族写 0x7D */
 #define LINK_READBACK_ADDR      0x7Du
 #define LINK_READBACK_MAGIC     0x5AA50000uL
 #define LINK_ATTACH_RETRIES     60u
 #define DMI_RETRY_MAX           201u    /* 官方 0x800C39E: s3=0xC8 */
+
+/* ================================================================
+ * Hardware TIM2 Timeout & Critical Section Helpers (AGENTS.md #1, #3)
+ * TIM2 自由计数, 1 tick = 1.125us -> 889 ticks ~= 1.000ms
+ * ================================================================ */
+#define TIM2_TICKS_PER_MS       889u
+
+typedef struct {
+    uint16_t last_cnt;
+    uint32_t elapsed_ticks;
+    uint32_t limit_ticks;
+} tim_timeout_t;
+
+void    tim_timeout_start_ms(tim_timeout_t *t, uint32_t ms);
+uint8_t tim_timeout_expired(tim_timeout_t *t);
 
 /* Init functions (config.c) */
 void wire_gpio_init(void);

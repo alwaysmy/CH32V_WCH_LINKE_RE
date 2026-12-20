@@ -28,6 +28,7 @@ typedef struct {
     uint8_t  sdi_fwd;            /* gp-0x794 — SDI 打印转发使能 */
     uint8_t  line_mode;          /* gp-0x79c — 0x0D-EE 02/03 (1线/2线标记) */
     uint8_t  session_open;       /* 0x0D-01 置 0, attach 置 1 */
+    uint8_t  mcu_cfg[7];         /* 0x06-04 扩展保护/配置字节缓存 */
 } cmd_session_t;
 
 extern cmd_session_t g_sess;

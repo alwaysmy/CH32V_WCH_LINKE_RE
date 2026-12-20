@@ -10,6 +10,8 @@
 * microcontroller manufactured by Nanjing Qinheng Microelectronics.
 *******************************************************************************/
 #include "ch32v30x_usbhs_device.h"
+#include "usb_transport.h"
+#include "config.h"
 
 #define Version_Num   0x0100   //V0100
 
@@ -32,28 +34,18 @@ volatile UINT8 USBHS_Dev_Endp0_Tog = 0x01;
 volatile UINT8 USBHS_Dev_Speed = 0x01; 
 volatile UINT8 USBHS_Int_Flag = 0x00; 
 
-volatile UINT16 USBHS_Endp1_Up_Flag = 0x00; 
-volatile UINT8 USBHS_Endp1_Down_Flag = 0x00; 
-volatile UINT8 USBHS_Endp1_Down_Len = 0x00; 
-volatile UINT8 USBHS_Endp1_T_Tog = 0x00;
-volatile UINT8 USBHS_Endp1_R_Tog = 0x00;
-
-volatile UINT16 USBHS_Endp2_Up_Flag = 0x00; 
-volatile UINT16 USBHS_Endp2_Up_LoadPtr = 0x00; 
-volatile UINT8 USBHS_Endp2_Down_Flag = 0x00; 
-
-u8 Endp1Busy = 0;
-
-u8 EP1_OUT_Flag = 0;
-u8 EP2_OUT_Flag = 0;
-u8 Endp3Busy = 0;
-u8 Flag_LED = 0;
-u8 EP1_Rx_Cnt, EP2_Rx_Cnt, EP3_Rx_Cnt;
+volatile u8 EP1_OUT_Flag = 0;
+volatile u8 EP2_OUT_Flag = 0;
+volatile u8 EP1_RX_Consuming = 0;
+volatile u8 EP2_RX_Consuming = 0;
+volatile u8 USBHS_Bus_Reset_Flag = 0;
+static volatile uint32_t s_usb_irq_lock_depth = 0;
+volatile u16 EP1_Rx_Cnt = 0, EP2_Rx_Cnt = 0, EP3_Rx_Cnt = 0;
 /******************************************************************************/
-/* WCH-LinkE USB device descriptor (VID=1A86 PID=8012, USB 2.0) */
+/* WCH-LinkE USB device descriptor (VID=1A86 PID=8012, USB 2.01 for BOS/MS OS 2.0) */
 UINT8 MyDevDescr[18] = {
     0x12, 0x01,                     /* bLength, bDescriptorType */
-    0x00, 0x02,                     /* bcdUSB = 2.00 */
+    0x01, 0x02,                     /* bcdUSB = 2.01 (required for Windows BOS/MS OS 2.0) */
     0xEF, 0x02, 0x01, 0x40,         /* bDeviceClass=Misc, Sub=2(common), Proto=1(IAD), bMaxPacket=64 */
     0x86, 0x1A,                     /* idVendor = 0x1A86 (WCH) */
     0x12, 0x80,                     /* idProduct = 0x8012 (WCH-LinkE USB2) */
@@ -84,22 +76,22 @@ const UINT8 MyCfgDescr_FS[] = {
     0x07,0x05,0x84,0x03,0x40,0x00,0x01,
 };
 
-/* WCH-LinkE USB2.0 HS Config (same as FS) */
+/* WCH-LinkE USB2.0 HS Config (98B, Bulk MPS=512B per USB 2.0 HS spec) */
 const UINT8 MyCfgDescr_HS[] = {
     0x09,0x02,0x62,0x00,0x03,0x01,0x00,0x80,0xFA,
     0x09,0x04,0x00,0x00,0x02,0xFF,0x00,0x00,0x04,
-    0x07,0x05,0x02,0x02,0x40,0x00,0x00,
-    0x07,0x05,0x83,0x02,0x40,0x00,0x00,
+    0x07,0x05,0x02,0x02,0x00,0x02,0x00,
+    0x07,0x05,0x83,0x02,0x00,0x02,0x00,
     0x08,0x0B,0x01,0x02,0x02,0x02,0x01,0x04,
     0x09,0x04,0x01,0x00,0x02,0x0A,0x00,0x00,0x00,
-    0x07,0x05,0x03,0x02,0x40,0x00,0x00,
-    0x07,0x05,0x81,0x02,0x40,0x00,0x00,
+    0x07,0x05,0x03,0x02,0x00,0x02,0x00,
+    0x07,0x05,0x81,0x02,0x00,0x02,0x00,
     0x09,0x04,0x02,0x00,0x01,0x02,0x02,0x01,0x00,
     0x05,0x24,0x00,0x10,0x01,
     0x05,0x24,0x01,0x00,0x01,
     0x04,0x24,0x02,0x02,
     0x05,0x24,0x06,0x02,0x01,
-    0x07,0x05,0x84,0x03,0x40,0x00,0x01,
+    0x07,0x05,0x84,0x03,0x40,0x00,0x04,
 };
 
 /* Config descriptor 2 — 官方原生 vendor 配置 (逐字节取自 v2 固件 0x1C9E0)
@@ -109,15 +101,29 @@ const UINT8 MyCfgDescr_HS[] = {
  * 自然分流: WCH 原生驱动走本配置 (McuCompilerDll/minichlink 路径) */
 const UINT8 MyCfgDescr_Vendor[120] = {
     0x09,0x02,0x78,0x00,0x03,0x01,0x00,0x80,0x32,0x08,0x0B,0x00,
-    0x01,0xFF,0x00,0x00,0x02,0x09,0x04,0x00,0x00,0x04,0xFF,0x80,
-    0x55,0x00,0x07,0x05,0x82,0x02,0x40,0x00,0x00,0x07,0x05,0x02,
+    0x01,0xFF,0x00,0x00,0x05,0x09,0x04,0x00,0x00,0x04,0xFF,0x80,
+    0x55,0x05,0x07,0x05,0x82,0x02,0x40,0x00,0x00,0x07,0x05,0x02,
     0x02,0x40,0x00,0x00,0x07,0x05,0x81,0x02,0x40,0x00,0x00,0x07,
     0x05,0x01,0x02,0x40,0x00,0x00,0x08,0x0B,0x01,0x02,0x02,0x02,
-    0x01,0x04,0x09,0x04,0x01,0x00,0x01,0x02,0x02,0x01,0x00,0x05,
+    0x01,0x06,0x09,0x04,0x01,0x00,0x01,0x02,0x02,0x01,0x00,0x05,
     0x24,0x00,0x10,0x01,0x05,0x24,0x01,0x00,0x01,0x04,0x24,0x02,
     0x02,0x05,0x24,0x06,0x01,0x02,0x07,0x05,0x84,0x03,0x40,0x00,
     0x01,0x09,0x04,0x02,0x00,0x02,0x0A,0x00,0x00,0x00,0x07,0x05,
     0x83,0x02,0x40,0x00,0x00,0x07,0x05,0x03,0x02,0x40,0x00,0x00,
+};
+
+/* USB 2.0 High-Speed (480 Mbps) 原生 vendor 配置: Bulk 端点 MPS=512B */
+const UINT8 MyCfgDescr_Vendor_HS[120] = {
+    0x09,0x02,0x78,0x00,0x03,0x01,0x00,0x80,0x32,0x08,0x0B,0x00,
+    0x01,0xFF,0x00,0x00,0x05,0x09,0x04,0x00,0x00,0x04,0xFF,0x80,
+    0x55,0x05,0x07,0x05,0x82,0x02,0x00,0x02,0x00,0x07,0x05,0x02,
+    0x02,0x00,0x02,0x00,0x07,0x05,0x81,0x02,0x00,0x02,0x00,0x07,
+    0x05,0x01,0x02,0x00,0x02,0x00,0x08,0x0B,0x01,0x02,0x02,0x02,
+    0x01,0x06,0x09,0x04,0x01,0x00,0x01,0x02,0x02,0x01,0x00,0x05,
+    0x24,0x00,0x10,0x01,0x05,0x24,0x01,0x00,0x01,0x04,0x24,0x02,
+    0x02,0x05,0x24,0x06,0x01,0x02,0x07,0x05,0x84,0x03,0x40,0x00,
+    0x04,0x09,0x04,0x02,0x00,0x02,0x0A,0x00,0x00,0x00,0x07,0x05,
+    0x83,0x02,0x00,0x02,0x00,0x07,0x05,0x03,0x02,0x00,0x02,0x00,
 };
 
 
@@ -138,12 +144,12 @@ const UINT8 MyProdInfo[] = {
 
 const UINT8 MySerNumInfo[] = {
     0x1A, 0x03,
-    '0','0','0','1','A','0','0','0','0','0','0','0',
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-    0x00,0x00,0x00,0x00,
+    '0', 0x00, '0', 0x00, '0', 0x00, '1', 0x00,
+    'A', 0x00, '0', 0x00, '0', 0x00, '0', 0x00,
+    '0', 0x00, '0', 0x00, '0', 0x00, '2', 0x00,
 };
 
-/* Interface string: "WCH CMSIS-DAP" (index 4) */
+/* Interface string: "WCH CMSIS-DAP" (index 4, composite DAP config index 1 only) */
 const UINT8 MyIfcInfo[] = {
     0x1C, 0x03,
     'W',0x00,'C',0x00,'H',0x00,' ',0x00,
@@ -152,12 +158,75 @@ const UINT8 MyIfcInfo[] = {
     'P',0x00,
 };
 
+/* Interface string: "WCH-LinkE RV-DAP" (index 5, native RV config index 0 IF0) */
+const UINT8 MyIfcRVInfo[] = {
+    0x22, 0x03,
+    'W',0x00,'C',0x00,'H',0x00,'-',0x00,
+    'L',0x00,'i',0x00,'n',0x00,'k',0x00,
+    'E',0x00,' ',0x00,'R',0x00,'V',0x00,
+    '-',0x00,'D',0x00,'A',0x00,'P',0x00,
+};
+
+/* Interface string: "WCH-LinkE CDC" (index 6, CDC-ACM IAD) */
+const UINT8 MyIfcCDCInfo[] = {
+    0x1C, 0x03,
+    'W',0x00,'C',0x00,'H',0x00,'-',0x00,
+    'L',0x00,'i',0x00,'n',0x00,'k',0x00,
+    'E',0x00,' ',0x00,'C',0x00,'D',0x00,
+    'C',0x00,
+};
+
 /* USB device qualified descriptor */
 const UINT8 MyUSBQUADesc[] = { 0x0A, 0x06, 0x00, 0x02, 0xFF, 0x00, 0xFF, 0x40,
         0x01, 0x00, };
-const UINT8 MyBOSDesc[] = { 0x05, 0x0f, 0x16, 0x00, 0x02, 0x07, 0x10, 0x02,
-        0x02, 0x00, 0x00, 0x00, 0x0a, 0x10, 0x03, 0x00, 0x0e, 0x00, 0x01, 0x0a,
-        0xff, 0x07, };
+
+/* BOS Descriptor (33B): MS OS 2.0 Platform Capability Descriptor
+ * UUID = {D8DD60DF-4589-4CC7-9CD2-659D9E648A9F}, bMS_VendorCode = 0x02,
+ * wMSOSDescriptorSetTotalLength = 0x00AA (170B, matches official @0x1C87C) */
+#define MS_OS_20_VENDOR_CODE    0x02u
+
+const UINT8 MyBOSDesc[33] = {
+    0x05, 0x0F, 0x21, 0x00, 0x01,   /* BOS header: wTotalLength=33, bNumDeviceCaps=1 */
+    0x1C, 0x10, 0x05, 0x00,         /* Platform Capability: bLength=28, type=0x10, cap=PLATFORM */
+    0xDF, 0x60, 0xDD, 0xD8, 0x89, 0x45, 0xC7, 0x4C,
+    0x9C, 0xD2, 0x65, 0x9D, 0x9E, 0x64, 0x8A, 0x9F,
+    0x00, 0x00, 0x03, 0x06,         /* dwWindowsVersion = 0x06030000 (Win 8.1+) */
+    0xAA, 0x00,                     /* wMSOSDescriptorSetTotalLength = 170 */
+    MS_OS_20_VENDOR_CODE,           /* bMS_VendorCode = 0x02 */
+    0x00                            /* bAltEnumCode = 0 */
+};
+
+/* MS OS 2.0 Descriptor Set (170B = 0x00AA, byte-for-byte from official v2 @0x1C87C..0x1C925)
+ * Binds IF0 (bFirstInterface=0, WinUSB vendor/DAP in both cfg index0 & index1) to WINUSB
+ * with CMSIS-DAP v2 DeviceInterfaceGUIDs {CDB3B5AD-293B-4663-AA36-1AAE46463776} */
+static const UINT8 MyMSOS20_DescSet[170] = {
+    /* Descriptor Set Header (10B) */
+    0x0A, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x03, 0x06,
+    0xAA, 0x00,
+    /* Function Subset Header (8B, bFirstInterface=0, wSubsetLength=160) */
+    0x08, 0x00, 0x02, 0x00,
+    0x00, 0x00, 0xA0, 0x00,
+    /* Compatible ID Descriptor (20B, "WINUSB") */
+    0x14, 0x00, 0x03, 0x00,
+    'W', 'I', 'N', 'U', 'S', 'B', 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    /* Registry Property Descriptor (132B, REG_MULTI_SZ DeviceInterfaceGUIDs) */
+    0x84, 0x00, 0x04, 0x00,
+    0x07, 0x00, 0x2A, 0x00,
+    'D', 0x00, 'e', 0x00, 'v', 0x00, 'i', 0x00, 'c', 0x00, 'e', 0x00,
+    'I', 0x00, 'n', 0x00, 't', 0x00, 'e', 0x00, 'r', 0x00, 'f', 0x00,
+    'a', 0x00, 'c', 0x00, 'e', 0x00, 'G', 0x00, 'U', 0x00, 'I', 0x00,
+    'D', 0x00, 's', 0x00, 0x00, 0x00,
+    0x50, 0x00,
+    '{', 0x00, 'C', 0x00, 'D', 0x00, 'B', 0x00, '3', 0x00, 'B', 0x00,
+    '5', 0x00, 'A', 0x00, 'D', 0x00, '-', 0x00, '2', 0x00, '9', 0x00,
+    '3', 0x00, 'B', 0x00, '-', 0x00, '4', 0x00, '6', 0x00, '6', 0x00,
+    '3', 0x00, '-', 0x00, 'A', 0x00, 'A', 0x00, '3', 0x00, '6', 0x00,
+    '-', 0x00, '1', 0x00, 'A', 0x00, 'A', 0x00, 'E', 0x00, '4', 0x00,
+    '6', 0x00, '4', 0x00, '6', 0x00, '3', 0x00, '7', 0x00, '7', 0x00,
+    '6', 0x00, '}', 0x00, 0x00, 0x00, 0x00, 0x00
+};
 
 /* WinUSB WCID (MS OS 1.0) descriptors */
 /* OS String Descriptor �� index 0xEE, signature "MSFT100" */
@@ -220,7 +289,7 @@ UINT8 TAB_USB_HS_OSC_DESC[sizeof(MyCfgDescr_FS)] = { 0x09, 0x07, /* Other parts 
  * @return  none
  */
 void USBHS_RCC_Init(void) {
-    RCC_USBHSPLLCLKConfig(RCC_HSBHSPLLCLKSource_HSE);
+    RCC_USBHSPLLCLKConfig(g_sysclk_using_hse ? RCC_HSBHSPLLCLKSource_HSE : RCC_HSBHSPLLCLKSource_HSI);
     RCC_USBHSConfig(RCC_USBPLL_Div2);
     RCC_USBHSPLLCKREFCLKConfig(RCC_USBHSPLLCKREFCLK_4M);
     RCC_USBCLK48MConfig(RCC_USBCLK48MCLKSource_USBPHY);
@@ -246,9 +315,9 @@ void USBHS_Device_Endp_Init(void) {
     USBHSD->BUF_MODE = 0x00;
 
     USBHSD->UEP0_MAX_LEN = 64;
-    USBHSD->UEP1_MAX_LEN = 64;
-    USBHSD->UEP2_MAX_LEN = 64;
-    USBHSD->UEP3_MAX_LEN = 64;
+    USBHSD->UEP1_MAX_LEN = USBHS_MAX_PACK_SIZE;
+    USBHSD->UEP2_MAX_LEN = USBHS_MAX_PACK_SIZE;
+    USBHSD->UEP3_MAX_LEN = USBHS_MAX_PACK_SIZE;
     USBHSD->UEP4_MAX_LEN = 64;
     USBHSD->UEP5_MAX_LEN = 512;
     USBHSD->UEP6_MAX_LEN = 512;
@@ -264,11 +333,11 @@ void USBHS_Device_Endp_Init(void) {
 
     USBHSD->UEP0_DMA = (UINT32) (UINT8 *) Ep0Buffer;
     USBHSD->UEP1_RX_DMA = (UINT32) (UINT8 *) Ep1Buffer;
-    USBHSD->UEP1_TX_DMA = (UINT32) (UINT8 *) (&Ep1Buffer[64]);
+    USBHSD->UEP1_TX_DMA = (UINT32) (UINT8 *) (&Ep1Buffer[USBHS_MAX_PACK_SIZE]);
     USBHSD->UEP2_RX_DMA = (UINT32) (UINT8 *) Ep2Buffer;
-    USBHSD->UEP2_TX_DMA = (UINT32) (UINT8 *) (&Ep2Buffer[64]);
+    USBHSD->UEP2_TX_DMA = (UINT32) (UINT8 *) (&Ep2Buffer[USBHS_MAX_PACK_SIZE]);
     USBHSD->UEP3_RX_DMA = (UINT32) (UINT8 *) Ep3Buffer;
-    USBHSD->UEP3_TX_DMA = (UINT32) (UINT8 *) (&Ep3Buffer[64]);
+    USBHSD->UEP3_TX_DMA = (UINT32) (UINT8 *) (&Ep3Buffer[USBHS_MAX_PACK_SIZE]);
 
     USBHSD->UEP0_TX_LEN = 0;
     USBHSD->UEP0_TX_CTRL = USBHS_EP_T_RES_NAK;
@@ -304,9 +373,11 @@ void USBHS_Device_Init(FunctionalState sta) {
         USBHSD->HOST_CTRL = USBHS_SUSPENDM;
 
         USBHSD->CONTROL = 0x00;
-        // USBHSD->CONTROL   = USBHS_DMA_EN | USBHS_INT_BUSY_EN | USBHS_HIGH_SPEED;
+#if IF_FULL_SPEED
         USBHSD->CONTROL = USBHS_DMA_EN | USBHS_INT_BUSY_EN | USBHS_FULL_SPEED;
-//        USBHSD->CONTROL   = USBHS_DMA_EN | USBHS_INT_BUSY_EN | USBHS_LOW_SPEED;
+#else
+        USBHSD->CONTROL = USBHS_DMA_EN | USBHS_INT_BUSY_EN | USBHS_HIGH_SPEED;
+#endif
 
         USBHSD->INT_EN = 0;
         USBHSD->INT_EN = USBHS_SETUP_ACT_EN | USBHS_TRANSFER_EN
@@ -365,12 +436,15 @@ void USBHS_IRQHandler(void) {
                 switch (USBHS_Dev_SetupReqCode) {
                 case USB_GET_DESCRIPTOR:
                 case 0x20:
+                case MS_OS_20_VENDOR_CODE: /* MS OS 2.0 multi-packet continuation */
                 case 0x01: /* WCID vendor request �� multi-packet continuation */ {
                     len = USBHS_Dev_SetupReqLen >= USBHS_UEP0_SIZE ?
                             USBHS_UEP0_SIZE : USBHS_Dev_SetupReqLen;
-                    memcpy(Ep0Buffer, pDescr, len);
+                    if (pDescr != NULL && len > 0u) {
+                        memcpy(Ep0Buffer, pDescr, len);
+                        pDescr += len;
+                    }
                     USBHS_Dev_SetupReqLen -= len;
-                    pDescr += len;
                     USBHSD->UEP0_TX_LEN = len;
                     USBHSD->UEP0_TX_CTRL ^= USBHS_EP_T_TOG_1;
                     break;
@@ -399,11 +473,11 @@ void USBHS_IRQHandler(void) {
             if (rx_token == PIDhs_IN) {
                 USBHSD->UEP1_TX_LEN = 0;
                 USBHSD->UEP1_TX_CTRL ^= USBHS_EP_T_TOG_1;
-                Endp1Busy = 0;
                 USBHSD->UEP1_TX_CTRL = (USBHSD->UEP1_TX_CTRL
                         & (~USBHS_EP_T_RES_MASK)) | USBHS_EP_T_RES_NAK;
             } else if (rx_token == PIDhs_OUT) {
                 if (USBHSD->INT_ST & USBHS_DEV_UIS_TOG_OK) {
+                    USBHSD->UEP1_RX_CTRL ^= USBHS_EP_R_TOG_1;
                     EP1_Rx_Cnt = USBHSD->RX_LEN;
                     EP1_OUT_Flag = 1;
                     USBHSD->UEP1_RX_CTRL = (USBHSD->UEP1_RX_CTRL
@@ -427,7 +501,9 @@ void USBHS_IRQHandler(void) {
                     USBHSD->UEP2_RX_CTRL ^= USBHS_EP_R_TOG_1;
                     EP2_Rx_Cnt = USBHSD->RX_LEN;
                     EP2_OUT_Flag = 1;
-
+                    /* 置 NAK 保护 Ep2Buffer, 由主循环消费完后重挂 ACK */
+                    USBHSD->UEP2_RX_CTRL = (USBHSD->UEP2_RX_CTRL
+                            & (~USBHS_EP_R_RES_MASK)) | USBHS_EP_R_RES_NAK;
                     DevEPhs_OUT_Deal(EP2_Rx_Cnt);
                 }
 
@@ -438,7 +514,6 @@ void USBHS_IRQHandler(void) {
                 USBHSD->UEP3_TX_CTRL ^= USBHS_EP_T_TOG_1;
                 USBHSD->UEP3_TX_CTRL = (USBHSD->UEP3_TX_CTRL
                         & (~USBHS_EP_T_RES_MASK)) | USBHS_EP_T_RES_NAK;
-                Endp3Busy = 0;
             } else if (rx_token == PIDhs_OUT) {
                 if (USBHSD->INT_ST & USBHS_DEV_UIS_TOG_OK) {
                     USBHSD->UEP3_RX_CTRL ^= USBHS_EP_R_TOG_1;
@@ -482,6 +557,14 @@ void USBHS_IRQHandler(void) {
                         errflag = 0xFF;
                     }
                     break;
+                case MS_OS_20_VENDOR_CODE: /* MS OS 2.0 Descriptor Set (wIndex=0x0007) */
+                    if (pMySetupReqPak->wIndex == 0x0007) {
+                        pDescr = MyMSOS20_DescSet;
+                        len = sizeof(MyMSOS20_DescSet);
+                    } else {
+                        errflag = 0xFF;
+                    }
+                    break;
                 default:
                     errflag = 0xFF; /* operation failed */
                     break;
@@ -517,8 +600,10 @@ void USBHS_IRQHandler(void) {
                 }
                 len = (USBHS_Dev_SetupReqLen >= USBHS_UEP0_SIZE) ?
                         USBHS_UEP0_SIZE : USBHS_Dev_SetupReqLen;
-                memcpy(Ep0Buffer, pDescr, len);
-                pDescr += len;
+                if (pDescr != NULL && len > 0u) {
+                    memcpy(Ep0Buffer, pDescr, len);
+                    pDescr += len;
+                }
             }
         } else {
             /* Handles standard USB request packets */
@@ -532,13 +617,19 @@ void USBHS_IRQHandler(void) {
                     break;
 
                 case USB_DESCR_TYP_CONFIG:
-                    /* Get configuration descriptor — 与官方一致:
-                     * index0 = 原生 vendor 120B (EP1 OUT/IN 命令应答, 官方驱动/DLL/winusb 手动绑定都走这)
-                     * index1 = 复合 WinUSB+CDC 98B (DAP 视图, 备用)
-                     * 证据: demo 在 WinUSB 下用 EP1 OUT/EP1 IN -> 官方 index0 必含 EP1 OUT */
+                    /* 按实测协商速率返回 512B(HS) 或 64B(FS) 配置描述符 */
+                    USBHS_Dev_Speed = ((USBHSD->SPEED_TYPE & 0x03u) == 0x01u) ? 0x01u : 0x00u;
                     if (((pMySetupReqPak->wValue) & 0xff) == 0x01) {
-                        pDescr = MyCfgDescr_HS;
-                        len = MyCfgDescr_HS[2];
+                        if (USBHS_Dev_Speed == 0x01u) {
+                            pDescr = MyCfgDescr_HS;
+                            len = MyCfgDescr_HS[2];
+                        } else {
+                            pDescr = MyCfgDescr_FS;
+                            len = MyCfgDescr_FS[2];
+                        }
+                    } else if (USBHS_Dev_Speed == 0x01u) {
+                        pDescr = MyCfgDescr_Vendor_HS;
+                        len = MyCfgDescr_Vendor_HS[2];
                     } else {
                         pDescr = MyCfgDescr_Vendor;
                         len = MyCfgDescr_Vendor[2];
@@ -578,6 +669,18 @@ void USBHS_IRQHandler(void) {
                         len = sizeof(MyIfcInfo);
                         break;
 
+                    case 5:
+                        /* Interface string: "WCH-LinkE RV-DAP" */
+                        pDescr = MyIfcRVInfo;
+                        len = sizeof(MyIfcRVInfo);
+                        break;
+
+                    case 6:
+                        /* Interface string: "WCH-LinkE CDC" */
+                        pDescr = MyIfcCDCInfo;
+                        len = sizeof(MyIfcCDCInfo);
+                        break;
+
                     case 0xEE:
                         /* WCID OS String Descriptor */
                         pDescr = MyOSStringDesc;
@@ -602,9 +705,9 @@ void USBHS_IRQHandler(void) {
                     break;
 
                 case 0x0f:
-                    /* BOS descriptor */
-                    /* USB2.0 devices do not support BOS descriptors */
-                    errflag = 0xFF;
+                    /* BOS descriptor (USB 2.01, MS OS 2.0 Platform Capability) */
+                    pDescr = MyBOSDesc;
+                    len = sizeof(MyBOSDesc);
                     break;
                 default:
                     errflag = 0xFF;
@@ -618,8 +721,10 @@ void USBHS_IRQHandler(void) {
                     }
                     len = (USBHS_Dev_SetupReqLen >= USBHS_UEP0_SIZE) ?
                             USBHS_UEP0_SIZE : USBHS_Dev_SetupReqLen;
-                    memcpy(Ep0Buffer, pDescr, len);
-                    pDescr += len;
+                    if (pDescr != NULL && len > 0u) {
+                        memcpy(Ep0Buffer, pDescr, len);
+                        pDescr += len;
+                    }
                 }
             }
                 break;
@@ -638,9 +743,20 @@ void USBHS_IRQHandler(void) {
                 break;
 
             case USB_SET_CONFIGURATION:
-                /* Set configuration values */
+                /* Set configuration values + reset endpoint data toggles (USB 2.0 §9.4.7) */
                 USBHS_Dev_Config = ( pMySetupReqPak->wValue) & 0xff;
                 USBHS_Dev_EnumStatus = 0x01;
+                USBHSD->UEP1_TX_LEN = 0;
+                USBHSD->UEP1_TX_CTRL = USBHS_EP_T_RES_NAK | USBHS_EP_T_TOG_0;
+                USBHSD->UEP1_RX_CTRL = USBHS_EP_R_RES_ACK | USBHS_EP_R_TOG_0;
+                USBHSD->UEP2_TX_LEN = 0;
+                USBHSD->UEP2_TX_CTRL = USBHS_EP_T_RES_NAK | USBHS_EP_T_TOG_0;
+                USBHSD->UEP2_RX_CTRL = USBHS_EP_R_RES_ACK | USBHS_EP_R_TOG_0;
+                USBHSD->UEP3_TX_LEN = 0;
+                USBHSD->UEP3_TX_CTRL = USBHS_EP_T_RES_NAK | USBHS_EP_T_TOG_0;
+                USBHSD->UEP3_RX_CTRL = USBHS_EP_R_RES_ACK | USBHS_EP_R_TOG_0;
+                EP1_OUT_Flag = 0;
+                EP2_OUT_Flag = 0;
                 break;
 
             case USB_CLEAR_FEATURE: {
@@ -659,7 +775,7 @@ void USBHS_IRQHandler(void) {
 
                     case 0x02:
                         /* SET Endp2 Rx to USBHS_EP_R_RES_ACK;USBHS_EP_R_TOG_0 */
-                        USBHSD->UEP2_TX_CTRL = USBHS_EP_R_RES_ACK
+                        USBHSD->UEP2_RX_CTRL = USBHS_EP_R_RES_ACK
                                 | USBHS_EP_R_TOG_0;
                         break;
 
@@ -671,7 +787,7 @@ void USBHS_IRQHandler(void) {
                         break;
 
                     case 0x01:
-                        /* SET Endp1 Rx to USBHS_EP_R_RES_NAK;USBHS_EP_R_TOG_0 */
+                        /* SET Endp1 Rx to USBHS_EP_R_RES_ACK;USBHS_EP_R_TOG_0 */
                         USBHSD->UEP1_RX_CTRL = USBHS_EP_R_RES_ACK
                                 | USBHS_EP_R_TOG_0;
                         break;
@@ -804,48 +920,184 @@ void USBHS_IRQHandler(void) {
         }
         USBHSD->INT_FG = USBHS_SETUP_FLAG;
     } else if (USBHS_Int_Flag & USBHS_DETECT_FLAG) {
+        /* USB Bus Reset: 复位所有状态与等待/忙标志, 防止主循环死等 */
         USBHS_Dev_Config = 0x00;
         USBHS_Dev_Address = 0x00;
         USBHS_Dev_SleepStatus = 0x00;
         USBHS_Dev_EnumStatus = 0x00;
-        USBHS_Device_Endp_Init(); 
-        USBHS_Device_SetAddress(USBHS_Dev_Address); 
+        USBHS_Dev_SetupReqLen = 0x00;
+        USBHS_Dev_Speed = ((USBHSD->SPEED_TYPE & 0x03u) == 0x01u) ? 0x01u : 0x00u;
+        pDescr = NULL;
+        EP1_OUT_Flag = 0;
+        EP2_OUT_Flag = 0;
+        EP1_Rx_Cnt = 0;
+        EP2_Rx_Cnt = 0;
+        EP3_Rx_Cnt = 0;
+        EP1_RX_Consuming = 0;
+        EP2_RX_Consuming = 0;
+        USBHS_Bus_Reset_Flag = 1;
+        USBHS_Device_Endp_Init();
+        USBHS_Device_SetAddress(USBHS_Dev_Address);
         USBHSD->INT_FG = USBHS_DETECT_FLAG;
     } else if (USBHS_Int_Flag & USBHS_SUSPEND_FLAG) {
+        /* USB Suspend: 遵循 USB 2.0 §9.1.1.5 保留各端点 DATA0/DATA1 toggle，
+         * 仅清理挂起中的 TX 并对既无待处理包也未被主循环消费的空闲 RX 端点维持 ACK */
         USBHS_Dev_SleepStatus &= ~0x02;
         USBHS_Dev_EnumStatus = 0x01;
+        USBHSD->UEP1_TX_CTRL = (USBHSD->UEP1_TX_CTRL & ~USBHS_EP_T_RES_MASK) | USBHS_EP_T_RES_NAK;
+        if (!EP1_OUT_Flag && !EP1_RX_Consuming) {
+            USBHSD->UEP1_RX_CTRL = (USBHSD->UEP1_RX_CTRL & ~USBHS_EP_R_RES_MASK) | USBHS_EP_R_RES_ACK;
+        }
+        USBHSD->UEP2_TX_CTRL = (USBHSD->UEP2_TX_CTRL & ~USBHS_EP_T_RES_MASK) | USBHS_EP_T_RES_NAK;
+        if (!EP2_OUT_Flag && !EP2_RX_Consuming) {
+            USBHSD->UEP2_RX_CTRL = (USBHSD->UEP2_RX_CTRL & ~USBHS_EP_R_RES_MASK) | USBHS_EP_R_RES_ACK;
+        }
+        USBHSD->UEP3_TX_CTRL = (USBHSD->UEP3_TX_CTRL & ~USBHS_EP_T_RES_MASK) | USBHS_EP_T_RES_NAK;
+        USBHSD->UEP3_RX_CTRL = (USBHSD->UEP3_RX_CTRL & ~USBHS_EP_R_RES_MASK) | USBHS_EP_R_RES_ACK;
         USBHSD->INT_FG = USBHS_SUSPEND_FLAG;
     }
 }
 
-/*********************************************************************
- * @fn      void DevEPhs_IN_Deal
- *
- * @brief   Device endpoint2 IN.
- *
- * @param   l - IN length(<64B)
- *
- * @return  none
- */
-void DevEPhs_IN_Deal(UINT8 l) {
+uint16_t usbhs_bulk_mps(void)
+{
+    return (USBHS_Dev_Speed == 0x01u) ? 512u : 64u;
+}
+
+void DevEPhs_IN_Deal(UINT16 l) {
     USBHSD->UEP2_TX_LEN = l;
     USBHSD->UEP2_TX_CTRL = (USBHSD->UEP2_TX_CTRL & (~USBHS_EP_T_RES_MASK))
             | USBHS_EP_T_RES_ACK;
 }
 
-/*********************************************************************
- * @fn      DevEPhs_OUT_Deal
- *
- * @brief   Deal device Endpoint 2 OUT.
- *
- * @param   l - Data length.
- *
- * @return  none
- */
-void DevEPhs_OUT_Deal(UINT8 l) {
+void DevEPhs_OUT_Deal(UINT16 l) {
     /* 数据留在 Ep2Buffer, 由主循环分发 (0x81->EP1 vendor, 其余->DAP)。
      * 不得在此自发应答: 旧版在此回 2 字节 00 00 会污染 DAP 应答流
      * (2026-09-06 自查 B15 修复)。 */
     (void)l;
+}
+
+/* ================================================================
+ * usb_transport.h 后端实现 (WCH USBHS)
+ * ================================================================ */
+
+void usb_transport_init(void)
+{
+    s_usb_irq_lock_depth = 0uL;
+    USBHS_RCC_Init();
+    USBHS_Device_Init(ENABLE);
+    NVIC_EnableIRQ(USBHS_IRQn);
+}
+
+void usb_transport_irq_lock(void)
+{
+    NVIC_DisableIRQ(USBHS_IRQn);
+    s_usb_irq_lock_depth++;
+    __asm__ volatile("" ::: "memory");
+}
+
+void usb_transport_irq_unlock(void)
+{
+    __asm__ volatile("" ::: "memory");
+    if (s_usb_irq_lock_depth > 0uL) {
+        s_usb_irq_lock_depth--;
+        if (s_usb_irq_lock_depth == 0uL) {
+            NVIC_EnableIRQ(USBHS_IRQn);
+        }
+    }
+}
+
+uint16_t usb_transport_bulk_mps(void)
+{
+    return usbhs_bulk_mps();
+}
+
+uint8_t usb_transport_ep_tx_ready(uint8_t ep)
+{
+    switch (ep) {
+    case 1u: return ((USBHSD->UEP1_TX_CTRL & USBHS_EP_T_RES_MASK) != USBHS_EP_T_RES_ACK) ? 1u : 0u;
+    case 2u: return ((USBHSD->UEP2_TX_CTRL & USBHS_EP_T_RES_MASK) != USBHS_EP_T_RES_ACK) ? 1u : 0u;
+    case 3u: return ((USBHSD->UEP3_TX_CTRL & USBHS_EP_T_RES_MASK) != USBHS_EP_T_RES_ACK) ? 1u : 0u;
+    default: return 0u;
+    }
+}
+
+void usb_transport_ep_send(uint8_t ep, const uint8_t *data, uint16_t len)
+{
+    if (len > USBHS_MAX_PACK_SIZE) len = USBHS_MAX_PACK_SIZE;
+    switch (ep) {
+    case 1u:
+        if (len > 0u) memcpy(&Ep1Buffer[USBHS_MAX_PACK_SIZE], data, len);
+        USBHSD->UEP1_TX_LEN  = len;
+        USBHSD->UEP1_TX_CTRL = (USBHSD->UEP1_TX_CTRL & ~USBHS_EP_T_RES_MASK) | USBHS_EP_T_RES_ACK;
+        break;
+    case 2u:
+        if (len > 0u) memcpy(&Ep2Buffer[USBHS_MAX_PACK_SIZE], data, len);
+        USBHSD->UEP2_TX_LEN  = len;
+        USBHSD->UEP2_TX_CTRL = (USBHSD->UEP2_TX_CTRL & ~USBHS_EP_T_RES_MASK) | USBHS_EP_T_RES_ACK;
+        break;
+    case 3u:
+        if (len > 0u) memcpy(&Ep3Buffer[USBHS_MAX_PACK_SIZE], data, len);
+        USBHSD->UEP3_TX_LEN  = len;
+        USBHSD->UEP3_TX_CTRL = (USBHSD->UEP3_TX_CTRL & ~USBHS_EP_T_RES_MASK) | USBHS_EP_T_RES_ACK;
+        break;
+    default:
+        break;
+    }
+}
+
+void usb_transport_ep_rx_rearm(uint8_t ep)
+{
+    usb_transport_irq_lock();
+    switch (ep) {
+    case 1u:
+        EP1_RX_Consuming = 0u;
+        USBHSD->UEP1_RX_CTRL = (USBHSD->UEP1_RX_CTRL & ~USBHS_EP_R_RES_MASK) | USBHS_EP_R_RES_ACK;
+        break;
+    case 2u:
+        EP2_RX_Consuming = 0u;
+        USBHSD->UEP2_RX_CTRL = (USBHSD->UEP2_RX_CTRL & ~USBHS_EP_R_RES_MASK) | USBHS_EP_R_RES_ACK;
+        break;
+    default:
+        break;
+    }
+    usb_transport_irq_unlock();
+}
+
+uint8_t *usb_transport_ep_rx_buf(uint8_t ep)
+{
+    switch (ep) {
+    case 1u: return Ep1Buffer;
+    case 2u: return Ep2Buffer;
+    case 3u: return Ep3Buffer;
+    default: return NULL;
+    }
+}
+
+void usb_transport_poll_events(usb_rx_events_t *ev)
+{
+    ev->bus_reset = 0u;
+    ev->ep1_ready = 0u;
+    ev->ep1_len   = 0u;
+    ev->ep2_ready = 0u;
+    ev->ep2_len   = 0u;
+
+    usb_transport_irq_lock();
+    if (USBHS_Bus_Reset_Flag) {
+        USBHS_Bus_Reset_Flag = 0u;
+        ev->bus_reset = 1u;
+    }
+    if (EP1_OUT_Flag) {
+        EP1_OUT_Flag = 0u;
+        EP1_RX_Consuming = 1u;
+        ev->ep1_len   = EP1_Rx_Cnt;
+        ev->ep1_ready = 1u;
+    }
+    if (EP2_OUT_Flag) {
+        EP2_OUT_Flag = 0u;
+        EP2_RX_Consuming = 1u;
+        ev->ep2_len   = EP2_Rx_Cnt;
+        ev->ep2_ready = 1u;
+    }
+    usb_transport_irq_unlock();
 }
 

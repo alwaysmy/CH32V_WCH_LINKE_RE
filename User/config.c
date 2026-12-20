@@ -17,8 +17,8 @@ void wire_gpio_init(void)
 
     /* PA7 输入上拉 (CFGLR 0b1000, ODR=1 → 上拉) */
     GPIOA->CFGLR = (GPIOA->CFGLR & ~SWDIO_CFGLR_MASK) | SWDIO_IN_PUPD;
-    /* PA5 浮空输入 */
-    GPIOA->CFGLR = (GPIOA->CFGLR & ~SWCLK_CFGLR_MASK) | 0uL;
+    /* PA5 浮空输入 (0b0100) */
+    GPIOA->CFGLR = (GPIOA->CFGLR & ~SWCLK_CFGLR_MASK) | (0x4uL << SWCLK_CFGLR_SHIFT);
     /* PA6 浮空输入 (TX 期间不干扰; RX/turnaround 时驱高作上拉辅助) */
     GPIOA->CFGLR = (GPIOA->CFGLR & ~PULLUP_CFGLR_MASK) | PULLUP_IN_FLOAT;
 
@@ -40,6 +40,23 @@ void wire_timer_init(void)
     tim.TIM_ClockDivision     = TIM_CKD_DIV1;
     TIM_TimeBaseInit(TIM2, &tim);
     TIM_Cmd(TIM2, ENABLE);
+}
+
+/* ---- 基于 TIM2 硬件自由计数的通用超时 (单次轮询间隔 <70ms 无溢出) ---- */
+void tim_timeout_start_ms(tim_timeout_t *t, uint32_t ms)
+{
+    t->last_cnt      = TIM2->CNT;
+    t->elapsed_ticks = 0uL;
+    t->limit_ticks   = ms * (uint32_t)TIM2_TICKS_PER_MS;
+}
+
+uint8_t tim_timeout_expired(tim_timeout_t *t)
+{
+    uint16_t now = TIM2->CNT;
+    uint16_t delta = (uint16_t)(now - t->last_cnt);
+    t->last_cnt = now;
+    t->elapsed_ticks += (uint32_t)delta;
+    return (t->elapsed_ticks >= t->limit_ticks) ? 1u : 0u;
 }
 
 /* ---- RST 脚 (原版 PC8 推挽, 默认释放=高) ---- */

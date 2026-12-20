@@ -29,6 +29,7 @@
 #define DAP_WRITE_ABORT         0x08u
 #define DAP_DELAY               0x09u
 #define DAP_RESET_TARGET        0x0Au
+#define DAP_SWJ_PINS            0x10u
 #define DAP_SWJ_CLOCK           0x11u
 #define DAP_SWJ_SEQUENCE        0x12u
 #define DAP_SWD_CONFIGURE       0x13u
@@ -232,8 +233,17 @@ void dap_process(const uint8_t *req, uint8_t req_len, uint8_t *resp, uint8_t *re
         *resp_len = 2;
         break;
 
+    case DAP_TRANSFER_ABORT:                     /* DESIGN_SPEC §0 TODO-4: no-op */
+        *resp_len = 1;
+        break;
+
     case DAP_WRITE_ABORT:
         resp[1] = DAP_TRANSFER_OK;
+        *resp_len = 2;
+        break;
+
+    case DAP_SWJ_PINS:                           /* DESIGN_SPEC §0 TODO-4: no-op, return pin state */
+        resp[1] = 0;
         *resp_len = 2;
         break;
 

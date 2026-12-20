@@ -294,13 +294,13 @@ typedef volatile unsigned long  *PUINT32V;
 #endif
 
 /* Global define */
-#define IF_FULL_SPEED       1
+#define IF_FULL_SPEED       0
 
 #define USBHS_UEP0_SIZE     64
 #if IF_FULL_SPEED
 #define USBHS_MAX_PACK_SIZE 64
 #else
-#define USBHS_MAX_PACK_SIZE 64
+#define USBHS_MAX_PACK_SIZE 512
 #endif
 /******************************************************************************/
 /* Definition of USB device configuration */
@@ -631,25 +631,20 @@ extern volatile UINT8  USBHS_Dev_Address;                                       
 extern volatile UINT8  USBHS_Dev_SleepStatus;                                   /* USBHS device sleep state */
 extern volatile UINT8  USBHS_Dev_EnumStatus;                                    /* USBHS device enumeration status */
 extern volatile UINT8  USBHS_Dev_Endp0_Tog;                                     /* USBHS device endpoint 0 sync flag */
-
-extern volatile UINT16 USBHS_Endp1_Up_Flag;                                     /* USBHS device data upload status of endpoint 1: 0: idle; 1: uploading; */
-extern volatile UINT8  USBHS_Endp1_Down_Flag;                                   /* USBHS device download success flag of endpoint 1 */
-extern volatile UINT8  USBHS_Endp1_Down_Len;                                    /* USBHS device download length of endpoint 1 */
-
-extern volatile UINT16 USBHS_Endp2_Up_Flag;                                     /* USBHS device data upload status of endpoint 2: 0: idle; 1: uploading; */
-extern volatile UINT16 USBHS_Endp2_Up_LoadPtr;                                  /* USBHS device Data Upload Load Offset of endpoint 2 */
-extern volatile UINT8  USBHS_Endp2_Down_Flag;                                   /* USBHS device download success flag of endpoint 2 */
-extern u8 Endp1Busy;
-extern u8 EP1_OUT_Flag;
-extern u8 EP2_OUT_Flag;
-extern u8 Endp3Busy;
-extern u8 Flag_LED;
+extern volatile u8 EP1_OUT_Flag;
+extern volatile u8 EP2_OUT_Flag;
+extern volatile u16 EP1_Rx_Cnt;
+extern volatile u16 EP2_Rx_Cnt;
+extern volatile u16 EP3_Rx_Cnt;
+extern volatile u8 USBHS_Bus_Reset_Flag;
+extern volatile UINT8 USBHS_Dev_Speed;
 /********************************************************************************/
 extern void USBHS_RCC_Init( void );                                             /* USBHS device RCC initialization */
 extern void USBHS_Device_Endp_Init ( void );                                    /* USBHS device endpoint initialization */
 extern void USBHS_Device_Init ( FunctionalState sta );                          /* USBHS device initialization */
-void DevEPhs_IN_Deal(UINT8 l);
-void DevEPhs_OUT_Deal(UINT8 l);
+extern uint16_t usbhs_bulk_mps( void );
+void DevEPhs_IN_Deal(UINT16 l);
+void DevEPhs_OUT_Deal(UINT16 l);
 extern void USBHS_Device_SetAddress( UINT32 address );                          /* USBHS device set device address */
 extern void USBHS_IRQHandler( void );                                           /* USBHS device interrupt service routine */
 extern void USBHS_Sleep_WakeUp_Cfg( void );                                     /* USBHS device sleep and wake configuration */

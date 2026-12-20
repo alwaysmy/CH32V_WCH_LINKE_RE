@@ -10,7 +10,10 @@
 * Attention: This software (modified or not) and binary are used for 
 * microcontroller manufactured by Nanjing Qinheng Microelectronics.
 *******************************************************************************/
-#include "ch32v30x.h" 
+#include "ch32v30x.h"
+#include "config.h"
+
+volatile uint8_t g_sysclk_using_hse = 1u;
 
 /* 
 * Uncomment the line corresponding to the desired System clock (SYSCLK) frequency (after 
@@ -21,9 +24,9 @@
 //#define SYSCLK_FREQ_48MHz_HSE  48000000
 //#define SYSCLK_FREQ_56MHz_HSE  56000000
 //#define SYSCLK_FREQ_72MHz_HSE  72000000
-#define SYSCLK_FREQ_96MHz_HSE  96000000
+//#define SYSCLK_FREQ_96MHz_HSE  96000000
 //#define SYSCLK_FREQ_120MHz_HSE  120000000
-//#define SYSCLK_FREQ_144MHz_HSE  144000000
+#define SYSCLK_FREQ_144MHz_HSE  144000000
 //#define SYSCLK_FREQ_HSI    HSI_VALUE
 //#define SYSCLK_FREQ_48MHz_HSI  48000000
 //#define SYSCLK_FREQ_56MHz_HSI  56000000
@@ -695,16 +698,63 @@ static void SetSysClockTo120_HSE(void)
 
 #elif defined SYSCLK_FREQ_144MHz_HSE
 
+#define PLL_STARTUP_TIMEOUT     ((uint32_t)0x00020000)
+
+static void SetSysClockTo144_HSI_Fallback(void)
+{
+  __IO uint32_t tout;
+
+  /* 关闭未起振的 HSE / 旧 PLL，切到内部 HSI * 18 = 144MHz (CH32V30x_D8C USBHS PHY 亦支持 HSI 时钟源) */
+  RCC->CFGR0 &= (uint32_t)~(RCC_SW);
+  RCC->CTLR &= ~((uint32_t)(RCC_HSEON | RCC_PLLON));
+  EXTEN->EXTEN_CTR |= EXTEN_PLL_HSI_PRE;
+
+  RCC->CFGR0 |= (uint32_t)RCC_HPRE_DIV1;
+  RCC->CFGR0 |= (uint32_t)RCC_PPRE2_DIV1;
+  RCC->CFGR0 |= (uint32_t)RCC_PPRE1_DIV2;
+
+  RCC->CFGR0 &= (uint32_t)((uint32_t)~(RCC_PLLSRC | RCC_PLLXTPRE | RCC_PLLMULL));
+#ifdef CH32V30x_D8
+  RCC->CFGR0 |= (uint32_t)(RCC_PLLSRC_HSI_Div2 | RCC_PLLMULL18);
+#else
+  RCC->CFGR0 |= (uint32_t)(RCC_PLLSRC_HSI_Div2 | RCC_PLLMULL18_EXTEN);
+#endif
+
+  RCC->CTLR |= RCC_PLLON;
+  tout = 0;
+  while (((RCC->CTLR & RCC_PLLRDY) == 0) && (tout < PLL_STARTUP_TIMEOUT))
+  {
+    tout++;
+  }
+  if ((RCC->CTLR & RCC_PLLRDY) != 0)
+  {
+    RCC->CFGR0 &= (uint32_t)((uint32_t)~(RCC_SW));
+    RCC->CFGR0 |= (uint32_t)RCC_SW_PLL;
+    tout = 0;
+    while (((RCC->CFGR0 & (uint32_t)RCC_SWS) != (uint32_t)0x08) && (tout < PLL_STARTUP_TIMEOUT))
+    {
+      tout++;
+    }
+  }
+  g_sysclk_using_hse = 0u;
+}
+
 /*********************************************************************
  * @fn      SetSysClockTo144_HSE
  *
  * @brief   Sets System clock frequency to 144MHz and configure HCLK, PCLK2 and PCLK1 prescalers.
+ *          Honors DEBUGGER_CLK_MODE (0: HSE with HSI fallback, 1: HSE only, 2: HSI only).
  *
  * @return  none
  */
 static void SetSysClockTo144_HSE(void)
 {
-  __IO uint32_t StartUpCounter = 0, HSEStatus = 0;
+  __IO uint32_t StartUpCounter = 0, HSEStatus = 0, tout = 0;
+
+#if (DEBUGGER_CLK_MODE == 2u)
+  SetSysClockTo144_HSI_Fallback();
+  return;
+#endif
 
   RCC->CTLR |= ((uint32_t)RCC_HSEON);
 
@@ -745,25 +795,37 @@ static void SetSysClockTo144_HSE(void)
 
     /* Enable PLL */
     RCC->CTLR |= RCC_PLLON;
-    /* Wait till PLL is ready */
-    while((RCC->CTLR & RCC_PLLRDY) == 0)
+    /* Wait till PLL is ready (bounded) */
+    tout = 0;
+    while (((RCC->CTLR & RCC_PLLRDY) == 0) && (tout < PLL_STARTUP_TIMEOUT))
     {
+      tout++;
     }
-    /* Select PLL as system clock source */
-    RCC->CFGR0 &= (uint32_t)((uint32_t)~(RCC_SW));
-    RCC->CFGR0 |= (uint32_t)RCC_SW_PLL;
-    /* Wait till PLL is used as system clock source */
-    while ((RCC->CFGR0 & (uint32_t)RCC_SWS) != (uint32_t)0x08)
+    if ((RCC->CTLR & RCC_PLLRDY) != 0)
     {
+      /* Select PLL as system clock source */
+      RCC->CFGR0 &= (uint32_t)((uint32_t)~(RCC_SW));
+      RCC->CFGR0 |= (uint32_t)RCC_SW_PLL;
+      /* Wait till PLL is used as system clock source (bounded) */
+      tout = 0;
+      while (((RCC->CFGR0 & (uint32_t)RCC_SWS) != (uint32_t)0x08) && (tout < PLL_STARTUP_TIMEOUT))
+      {
+        tout++;
+      }
+      if ((RCC->CFGR0 & (uint32_t)RCC_SWS) == (uint32_t)0x08)
+      {
+        g_sysclk_using_hse = 1u;
+        return;
+      }
     }
   }
-  else
-  {
-        /*
-         * If HSE fails to start-up, the application will have wrong clock
-     * configuration. User can add here some code to deal with this error
-         */
-  }
+
+  /* HSE 起振或 PLL 锁定失败 */
+  RCC->CTLR &= ~((uint32_t)(RCC_HSEON | RCC_PLLON));
+  g_sysclk_using_hse = 0u;
+#if (DEBUGGER_CLK_MODE == 0u)
+  SetSysClockTo144_HSI_Fallback();
+#endif
 }
 
 #elif defined SYSCLK_FREQ_48MHz_HSI

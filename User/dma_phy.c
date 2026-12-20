@@ -16,7 +16,7 @@
 
 #include "dma_phy.h"
 #include <string.h>
-#include "ch32v30x_usbhs_device.h"
+#include "usb_transport.h"
 #include "wire_phy.h"
 
 /* PA7 模式: AF 推挽 0b1011 (TX), GPIO 开漏 0b0111 (RX: ODR 控制驱低/释放) */
@@ -110,10 +110,10 @@ static int build_read_frame(uint8_t addr)
 static void sdio_dma_send(int count)
 {
     DMA_InitTypeDef dma;
-    uint32_t guard = 4000000uL;
+    tim_timeout_t tout;
 
-    /* 官方 sub_341A: DMA 期间屏蔽 USB 中断 */
-    USBHSD->INT_EN = 0;
+    /* 官方 sub_341A: DMA 期间屏蔽 USB 中断 (经传输层抽象) */
+    usb_transport_irq_lock();
 
     SDIO_PWM_TIM->CNT = 0;
 
@@ -134,8 +134,9 @@ static void sdio_dma_send(int count)
 
     SDIO_PWM_TIM->CTLR1 |= TIM_CEN;            /* 起振, update 流驱动 DMA */
 
+    tim_timeout_start_ms(&tout, 50uL);         /* AGENTS.md #1: TIM2 硬件超时 */
     while (DMA_GetFlagStatus(SDIO_PWM_DMA_FLAG) == RESET) {
-        if (--guard == 0uL) break;
+        if (tim_timeout_expired(&tout)) break;
     }
     DMA_ClearFlag(SDIO_PWM_DMA_FLAG);
 
@@ -144,7 +145,7 @@ static void sdio_dma_send(int count)
     SDIO_PWM_TIM->CTLR1 &= ~TIM_CEN;
     DMA_Cmd(SDIO_PWM_DMA_CH, DISABLE);
 
-    USBHSD->INT_EN = 0x27;                           /* 官方恢复值 */
+    usb_transport_irq_unlock();
 }
 
 /* ---- RX: 1-Wire 式读槽 ×32 (官方 sub_341A post-DMA 逐拍复刻) ---- */
@@ -160,7 +161,6 @@ static uint32_t sdio_read_response(void)
     GPIOA->BSHR = PULLUP_BSHR_SET;                   /* PA6 高: 经 1K 补强上拉 */
 
     for (i = 31; i >= 0; i--) {
-        uint32_t guard;
         int bit;
 
         GPIOA->BCR = SWDIO_BSHR_SET;                 /* 起始: 驱低 ~2 拍 */
@@ -173,11 +173,10 @@ static uint32_t sdio_read_response(void)
 
         bit = (int)((GPIOA_INDR_REG >> SWDIO_BIT) & 1uL);
         result = (result << 1) | (uint32_t)bit;
-        if (bit == 0) {                              /* 目标拉低: 等其释放, TIM4 计拍超时 */
+        if (bit == 0) {                              /* 目标拉低: 等其释放, TIM4 硬件计拍超时 */
             SDIO_RX_TIM->CNT = 0;
-            guard = RX_TIMEOUT_TICKS;
             while (!(GPIOA_INDR_REG & SWDIO_BSHR_SET)) {
-                if ((SDIO_RX_TIM->CNT > guard) || (--guard == 0uL)) break;
+                if (SDIO_RX_TIM->CNT >= RX_TIMEOUT_TICKS) break;
             }
         }
         SDIO_RX_TIM->CNT = 0;                        /* 帧间隔 ~2 拍 */

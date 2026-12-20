@@ -11,18 +11,21 @@
 *******************************************************************************/
 #include "ch32v30x_it.h"
 
+volatile uint32_t g_wild_nmi_cnt = 0;
+
+void NMI_Handler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+void HardFault_Handler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+
 /*********************************************************************
  * @fn      NMI_Handler
  *
- * @brief   This function handles NMI exception.
+ * @brief   This function handles NMI exception (returns via mret, no hang).
  *
  * @return  none
  */
 void NMI_Handler(void)
 {
-  while (1)
-  {
-  }
+  g_wild_nmi_cnt++;
 }
 
 /*********************************************************************
