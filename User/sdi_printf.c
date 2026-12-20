@@ -31,6 +31,10 @@ void sdi_printf_set_enable(uint8_t enable)
         fwd_enabled = 1;
     } else if (!enable && fwd_enabled) {
         fwd_enabled = 0;
+        ring_wr = 0;
+        ring_rd = 0;
+        /* 若之前因背压暂未取走 DATA0, 禁用时清零握手防止目标端永久阻塞在 printf */
+        (void)dmi_write_retry(DMI_DATA0, 0, 0);
     }
 }
 

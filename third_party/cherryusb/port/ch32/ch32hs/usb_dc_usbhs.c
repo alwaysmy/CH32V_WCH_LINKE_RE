@@ -472,6 +472,9 @@ void USBD_IRQHandler(uint8_t busid)
                         USB_SET_RX_DMA(ep_idx, (uint32_t)g_ch32_usbhs_udc.out_ep[ep_idx].xfer_buf);
                         USB_SET_RX_CTRL(ep_idx, (USB_GET_RX_CTRL(ep_idx) & ~USBHS_EP_R_RES_MASK) | USBHS_EP_R_RES_ACK);
                     }
+                } else {
+                    /* 重复包(TOG_OK==0): 丢弃后恢复 ACK, 避免端点永久停在 NAK */
+                    USB_SET_RX_CTRL(ep_idx, (USB_GET_RX_CTRL(ep_idx) & ~USBHS_EP_R_RES_MASK) | USBHS_EP_R_RES_ACK);
                 }
             }
         }

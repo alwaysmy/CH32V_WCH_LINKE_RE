@@ -74,7 +74,7 @@ static const uint8_t s_cfg_desc_hs[120] = {
     /* IF1: CDC Comm */
     0x09, 0x04, 0x01, 0x00, 0x01, 0x02, 0x02, 0x01, 0x00,
     0x05, 0x24, 0x00, 0x10, 0x01,
-    0x05, 0x24, 0x01, 0x00, 0x01,
+    0x05, 0x24, 0x01, 0x00, 0x02,
     0x04, 0x24, 0x02, 0x02,
     0x05, 0x24, 0x06, 0x01, 0x02,
     0x07, 0x05, EP4_IN_ADDR,  0x03, 0x40, 0x00, 0x04,
@@ -96,7 +96,7 @@ static const uint8_t s_cfg_desc_fs[120] = {
     0x08, 0x0B, 0x01, 0x02, 0x02, 0x02, 0x01, 0x05,
     0x09, 0x04, 0x01, 0x00, 0x01, 0x02, 0x02, 0x01, 0x00,
     0x05, 0x24, 0x00, 0x10, 0x01,
-    0x05, 0x24, 0x01, 0x00, 0x01,
+    0x05, 0x24, 0x01, 0x00, 0x02,
     0x04, 0x24, 0x02, 0x02,
     0x05, 0x24, 0x06, 0x01, 0x02,
     0x07, 0x05, EP4_IN_ADDR,  0x03, 0x40, 0x00, 0x01,
@@ -249,8 +249,13 @@ static const struct usb_descriptor s_usb_desc_rv = {
 static const struct usb_descriptor s_usb_desc_dap = {
     .device_descriptor_callback = device_descriptor_dap_cb,
     .config_descriptor_callback = config_descriptor_dap_cb,
+#ifdef USB_FORCE_FS
+    .device_quality_descriptor_callback = NULL,
+    .other_speed_descriptor_callback = NULL,
+#else
     .device_quality_descriptor_callback = device_quality_descriptor_cb,
     .other_speed_descriptor_callback = other_speed_descriptor_cb,
+#endif
     .string_descriptor_callback = string_descriptor_dap_cb,
     .msosv2_descriptor = &s_msosv2,
     .bos_descriptor = &s_bos,
@@ -390,11 +395,20 @@ uint8_t usb_transport_get_mode(void)
 
 void usb_transport_switch_mode_and_reset(uint8_t mode)
 {
+    uint16_t magic = (mode == USB_MODE_DAP_HS_WINUSB) ? USB_MODE_MAGIC_DAP_HS : USB_MODE_MAGIC_RV_FS;
+    tim_timeout_t to;
+
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_PWR | RCC_APB1Periph_BKP, ENABLE);
     PWR_BackupAccessCmd(ENABLE);
-    BKP_WriteBackupRegister(BKP_DR1,
-        (mode == USB_MODE_DAP_HS_WINUSB) ? USB_MODE_MAGIC_DAP_HS : USB_MODE_MAGIC_RV_FS);
-    Delay_Ms(20);
+    BKP_WriteBackupRegister(BKP_DR1, magic);
+    (void)BKP_ReadBackupRegister(BKP_DR1);
+
+    /* 等待当前 EP1/EP2 IN 应答发完后再断开 USB, 避免主机读不到切换确认包 */
+    tim_timeout_start_ms(&to, 50uL);
+    while ((!usb_transport_ep_tx_ready(1u) || !usb_transport_ep_tx_ready(2u)) &&
+           !tim_timeout_expired(&to)) {
+    }
+    Delay_Ms(5);
     NVIC_DisableIRQ(USBHS_IRQn);
     usbd_deinitialize(USBD_BUS_ID);
     Delay_Ms(60);
@@ -458,21 +472,23 @@ uint8_t usb_transport_ep_tx_ready(uint8_t ep)
 void usb_transport_ep_send(uint8_t ep, const uint8_t *data, uint16_t len)
 {
     uint8_t *tx_buf = NULL;
-    uint16_t mps = active_mps();
-
-    if (!s_configured) return;
-    if (len > mps) len = mps;
+    uint16_t mps;
 
     if (ep == 1u)      tx_buf = s_ep1_tx_buf;
     else if (ep == 2u) tx_buf = s_ep2_tx_buf;
     else if (ep == 3u) tx_buf = s_ep3_tx_buf;
     else return;
 
+    usb_transport_irq_lock();
+    if (!s_configured) {
+        usb_transport_irq_unlock();
+        return;
+    }
+    mps = active_mps();
+    if (len > mps) len = mps;
     if (len > 0u && data != NULL) {
         memcpy(tx_buf, data, len);
     }
-
-    usb_transport_irq_lock();
     s_tx_busy[ep] = 1u;
     if (usbd_ep_start_write(USBD_BUS_ID, (uint8_t)(0x80u | ep), tx_buf, len) != 0) {
         s_tx_busy[ep] = 0u;
@@ -482,16 +498,20 @@ void usb_transport_ep_send(uint8_t ep, const uint8_t *data, uint16_t len)
 
 void usb_transport_ep_rx_rearm(uint8_t ep)
 {
-    uint16_t mps = active_mps();
-    if (!s_configured) return;
+    uint16_t mps;
 
     usb_transport_irq_lock();
+    if (!s_configured) {
+        usb_transport_irq_unlock();
+        return;
+    }
+    mps = active_mps();
     if (ep == 1u) {
         s_ep1_ready = 0u;
-        usbd_ep_start_read(USBD_BUS_ID, EP1_OUT_ADDR, s_ep1_rx_buf, mps);
+        (void)usbd_ep_start_read(USBD_BUS_ID, EP1_OUT_ADDR, s_ep1_rx_buf, mps);
     } else if (ep == 2u) {
         s_ep2_ready = 0u;
-        usbd_ep_start_read(USBD_BUS_ID, EP2_OUT_ADDR, s_ep2_rx_buf, mps);
+        (void)usbd_ep_start_read(USBD_BUS_ID, EP2_OUT_ADDR, s_ep2_rx_buf, mps);
     }
     usb_transport_irq_unlock();
 }

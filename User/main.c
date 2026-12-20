@@ -51,6 +51,8 @@ int main(void)
 
         if (ev.bus_reset) {
             flash_prog_reset();
+            sdi_printf_set_enable(0u);
+            g_sess.sdi_fwd = 0u;
         }
 
         /* ---- 任务 1a: EP1 OUT vendor 通道 (官方原生配置 index0: DLL/minichlink 走这里) ---- */
@@ -70,8 +72,8 @@ int main(void)
                 /* 0x02-05 (ramcode) 或 0x02-02/03/04 (写 Flash 数据流) */
                 flash_prog_on_ep2_out(ep2_buf, ev.ep2_len);
             } else if (ev.ep2_len > 0u && ep2_buf[0] == 0x81u) {
-                /* 复合配置: vendor 包走 EP2 OUT (WinUSB IF0), 应答 EP3 IN */
-                g_vendor_resp_ep = 3u;
+                /* IF0 EP2 OUT 收到 vendor 命令: 应答同接口 EP2 IN (避免污染 IF2 CDC EP3 IN) */
+                g_vendor_resp_ep = 2u;
                 cmd_parser_process(ep2_buf, (uint8_t)(ev.ep2_len > 64u ? 64u : ev.ep2_len));
             } else if (ev.ep2_len > 0u && ep2_buf[0] <= 0x1Du) {
                 static uint8_t resp_buf[64];
@@ -80,13 +82,13 @@ int main(void)
 
                 dap_process(ep2_buf, (uint8_t)(ev.ep2_len > 64u ? 64u : ev.ep2_len), resp_buf, &resp_len);
                 if (resp_len > 64u) resp_len = 64u;
-                /* DAP 应答走 EP3 IN (官方 index1: IF0 = EP2 OUT + EP3 IN) */
+                /* IF0 DAP 应答走同接口 EP2 IN (不与 IF2 CDC EP3 IN 冲突) */
                 tim_timeout_start_ms(&to, 50u);
-                while (!usb_transport_ep_tx_ready(3u)) {
+                while (!usb_transport_ep_tx_ready(2u)) {
                     if (tim_timeout_expired(&to)) break;
                 }
-                if (usb_transport_ep_tx_ready(3u)) {
-                    usb_transport_ep_send(3u, resp_buf, resp_len);
+                if (usb_transport_ep_tx_ready(2u)) {
+                    usb_transport_ep_send(2u, resp_buf, resp_len);
                 }
             }
             usb_transport_ep_rx_rearm(2u);
@@ -95,8 +97,10 @@ int main(void)
         /* ---- 任务 2: Phase 2 烧录/读内存泵轮询 (EP2 IN 非阻塞) ---- */
         flash_prog_poll();
 
-        /* ---- 任务 3: SDI printf 转发 ---- */
-        sdi_printf_poll();
+        /* ---- 任务 3: SDI printf 转发 (Flash 流水线空闲时才轮询, 防止与 DMI 流式读冲突) ---- */
+        if (!flash_prog_is_busy()) {
+            sdi_printf_poll();
+        }
 
         /* ---- 任务 4: CDC 泵 (SDI 环 → EP3 IN, 非阻塞) ----
          * RV 配置下 IF2 CDC-Data 使用 EP3 IN (0x83); 避免与 IF0 EP1 IN 命令应答冲突。 */

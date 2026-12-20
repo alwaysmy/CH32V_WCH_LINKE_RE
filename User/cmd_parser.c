@@ -45,7 +45,7 @@ static uint32_t read_be32(const uint8_t *p)
 static void send_response(uint8_t len)
 {
     tim_timeout_t to;
-    uint8_t ep = (g_vendor_resp_ep == 3u) ? 3u : 1u;
+    uint8_t ep = (g_vendor_resp_ep >= 1u && g_vendor_resp_ep <= 3u) ? g_vendor_resp_ep : 1u;
 
     tim_timeout_start_ms(&to, 50u);
     while (!usb_transport_ep_tx_ready(ep)) {
@@ -92,13 +92,11 @@ static void status_response(uint8_t group, uint8_t len_echo, uint8_t status)
 static void handle_group_01_0A(const uint8_t *buf, uint8_t len, uint8_t is_short)
 {
     uint8_t group = is_short ? 0x0Au : 0x01u;
-    int rc = 0;
+    int rc = -1;
 
     if (len >= 11u) {
         uint32_t base = read_be32(&buf[3]);
         uint32_t size = read_be32(&buf[7]);
-        g_sess.region_base = base;
-        g_sess.region_len  = size;
         rc = flash_prog_set_region(base, size, g_sess.chip_family, is_short);
     }
     status_response(group, buf[2], (rc == 0) ? 0x01u : 0xFFu);
@@ -164,13 +162,11 @@ static void handle_group_02(const uint8_t *buf, uint8_t len)
 
 static void handle_group_03(const uint8_t *buf, uint8_t len)
 {
-    int rc = 0;
+    int rc = -1;
 
     if (len >= 11u) {
         uint32_t base = read_be32(&buf[3]);
         uint32_t size = read_be32(&buf[7]);
-        g_sess.region_base = base;
-        g_sess.region_len  = size;
         rc = flash_prog_set_read_region(base, size);
     }
     status_response(0x03u, buf[2], (rc == 0) ? 0x01u : 0xFFu);
@@ -400,6 +396,10 @@ static uint8_t attach_and_ident(uint32_t *chipid)
     if (*chipid == 0uL || *chipid == 0xFFFFFFFFuL || *chipid == 0xE339E339uL) {
         (void)dmi_read_target_u32(TARGET_CHIPID_FALLBACK_ADDR, chipid);
     }
+    if (*chipid == 0uL || *chipid == 0xFFFFFFFFuL || *chipid == 0xE339E339uL) {
+        wire_set_speed(saved_gear);
+        return 1;
+    }
     if (((*chipid >> 24) & 0xFFuL) == 0x30uL && dmi_boost_target_hsi_pll_72m() == 0) {
         wire_set_g0_profile(1u);
     } else {
@@ -425,6 +425,7 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
         wire_session_reset();
         dmi_invalidate_cache();
         flash_prog_reset();
+        sdi_printf_set_enable(0u);
         cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 0x04;
         cmd_buf[3] = 0x02; cmd_buf[4] = 0x16;    /* BCD 2.22 (对齐 v2.22 官方) */
         cmd_buf[5] = g_sess.hw_variant ? 0x12 : 0x02;
@@ -441,8 +442,9 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
             return 1;
         }
         g_sess.session_open = 1;
+        g_sess.chip_family  = chipid_to_family(chipid);
         cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 0x05;
-        cmd_buf[3] = chipid_to_family(chipid);   /* demo 实测: 应答[3]=族号(V307=0x06) */
+        cmd_buf[3] = g_sess.chip_family;         /* demo 实测: 应答[3]=族号(V307=0x06) */
         cmd_buf[4] = (uint8_t)(chipid >> 24);
         cmd_buf[5] = (uint8_t)(chipid >> 16);
         cmd_buf[6] = (uint8_t)(chipid >> 8);
@@ -457,6 +459,15 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
         cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 0x01;
         cmd_buf[3] = (uint8_t)((obr >> 8) & 0x03uL);
         send_response(4);
+        return 1;
+    }
+
+    case 0x05: { /* SetROMRAM 旧 (0x140D2): 81 0D 02 05 <mode[1:0]>, 写 USER[7:6] */
+        int rc = -1;
+        if (len >= 5u) {
+            rc = flash_prog_set_rom_ram((uint8_t)(buf[4] & 0x03u), 0u);
+        }
+        status_response(0x0Du, 1u, (rc == 0) ? 0x05u : 0xFFu);
         return 1;
     }
 
@@ -475,17 +486,23 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
     case 0x14: board_rst_drive(1); break;        /* SetRSTPin(1) */
     case 0x15: board_rst_drive(2); break;        /* SetRSTPin Hi-Z */
 
-    case 0x17: { /* GetROMRAM 新 (0x14AD0): 读目标 0x20001802 (对齐读 0x20001800 取高半字), 应答[3]=值>>5 */
-        uint32_t val = 0;
-        (void)dmi_read_target_u32(0x20001800uL, &val);
+    case 0x17: { /* GetROMRAM 新 (0x14AD0): 读 FLASH->OBR (0x4002201C) bits[9:7] (= USER[7:5]) */
+        uint32_t obr = 0;
+        (void)dmi_read_target_u32(0x4002201CuL, &obr);
         cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 0x04;
-        cmd_buf[3] = (uint8_t)((val >> 16) >> 5);
+        cmd_buf[3] = (uint8_t)((obr >> 7) & 0x07uL);
         send_response(4);
         return 1;
     }
 
-    case 0x18:                                   /* SetROMRAM 新 */
-        break;
+    case 0x18: { /* SetROMRAM 新 (0x14AEA): 81 0D 02 18 <mode[2:0]>, 写 USER[7:5] */
+        int rc = -1;
+        if (len >= 5u) {
+            rc = flash_prog_set_rom_ram((uint8_t)(buf[4] & 0x07u), 1u);
+        }
+        status_response(0x0Du, 1u, (rc == 0) ? 0x18u : 0xFFu);
+        return 1;
+    }
 
     case 0xEE: { /* SDI 控制 (0x13BE6) */
         if (len < 5u) break;
@@ -615,6 +632,8 @@ static int handle_group_0D(const uint8_t *buf, uint8_t len)
 
     case 0xFF: /* OptEnd / Detach: 官方应答 82 0D 01 FF */
         flash_prog_reset();
+        sdi_printf_set_enable(0u);
+        g_sess.sdi_fwd = 0u;
         cmd_buf[0] = 0x82; cmd_buf[1] = 0x0D; cmd_buf[2] = 0x01; cmd_buf[3] = 0xFF;
         send_response(4);
         return 1;

@@ -1101,3 +1101,22 @@ void usb_transport_poll_events(usb_rx_events_t *ev)
     usb_transport_irq_unlock();
 }
 
+uint8_t usb_transport_get_mode(void)
+{
+    return USB_MODE_RV_FS;
+}
+
+void usb_transport_switch_mode_and_reset(uint8_t mode)
+{
+    uint16_t magic = (mode == USB_MODE_DAP_HS_WINUSB) ? 0xA512u : 0xA510u;
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_PWR | RCC_APB1Periph_BKP, ENABLE);
+    PWR_BackupAccessCmd(ENABLE);
+    BKP_WriteBackupRegister(BKP_DR1, magic);
+    (void)BKP_ReadBackupRegister(BKP_DR1);
+    Delay_Ms(20);
+    USBHS_Device_Init(DISABLE);
+    Delay_Ms(60);
+    *(volatile uint32_t *)0xE000E048 = 0xBEEF0080uL;
+    for (;;) {}
+}
+

@@ -24,6 +24,7 @@ typedef enum {
 } flash_pipe_state_t;
 
 void    flash_prog_reset(void);
+uint8_t flash_prog_is_busy(void);
 uint8_t flash_prog_ep2_rx_active(void);
 uint8_t flash_prog_ep2_accepts_packet(const uint8_t *buf, uint16_t len);
 
@@ -49,6 +50,9 @@ int     flash_prog_check_rdp(void);                         /* 0x06-01 */
 int     flash_prog_disable_rdp(void);                       /* 0x06-02 */
 int     flash_prog_enable_rdp(void);                        /* 0x06-03 */
 int     flash_prog_check_rdp_ex(uint8_t *status_out);       /* 0x06-04 */
+
+/* 组 0x0D-05 / 0x0D-18: 修改目标芯片 Option Bytes USER[7:6] / USER[7:5] (SRAM_CODE_MODE) */
+int     flash_prog_set_rom_ram(uint8_t mode, uint8_t is_new_3bit);
 
 /* 组 0x0E: DisableDebug */
 int     flash_prog_disable_debug(void);
